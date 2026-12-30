@@ -1,0 +1,43 @@
+{
+  "name": "@wedotiny/tinyaqua",
+  "version": "0.1.0-pre.1",
+  "private": true,
+  "type": "module",
+  "description": "Experimental browser water simulation and numerical research laboratory",
+  "license": "MIT",
+  "engines": {
+    "node": ">=24.12 <25"
+  },
+  "scripts": {
+    "dev": "vite",
+    "typecheck": "tsc --noEmit",
+    "build": "vite build",
+    "preview": "vite preview",
+    "test": "node --experimental-transform-types tests/verify-core.mjs",
+    "test:release": "node tests/check-release.mjs",
+    "predev": "node scripts/prepare-assets.mjs",
+    "prebuild": "node scripts/prepare-assets.mjs",
+    "test:storage": "node --experimental-transform-types tests/storage-validation.mjs"
+  },
+  "dependencies": {
+    "@huggingface/transformers": "4.4.0",
+    "@mediapipe/tasks-vision": "0.10.35",
+    "@react-three/drei": "10.7.9",
+    "@react-three/fiber": "9.8.2",
+    "@techstark/opencv-js": "4.12.0-release.1",
+    "lucide-react": "0.553.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "three": "0.188.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "4.3.5",
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0",
+    "@types/three": "0.188.0",
+    "@webgpu/types": "0.1.74",
+    "tailwindcss": "4.3.5",
+    "typescript": "5.9.3",
+    "vite": "8.4.6"
+  }
+}

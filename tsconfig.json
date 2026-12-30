@@ -1,0 +1,8 @@
+{
+  "compilerOptions": {
+    "target":"ES2022","useDefineForClassFields":true,"module":"ESNext","lib":["ES2022","DOM","DOM.Iterable"],"moduleResolution":"Bundler",
+    "allowImportingTsExtensions":true,"noEmit":true,"jsx":"react-jsx","strict":true,"skipLibCheck":true,
+    "esModuleInterop":true,"types":["vite/client","@webgpu/types"]
+  },
+  "include":["src"]
+}

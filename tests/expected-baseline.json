@@ -1,0 +1,36 @@
+{
+  "product": {
+    "passed": 14,
+    "total": 15,
+    "failures": [
+      "VAL-RITTER-DAM"
+    ]
+  },
+  "R0.2b": {
+    "passed": 15,
+    "total": 15,
+    "failures": []
+  },
+  "R0.3": {
+    "passed": 14,
+    "total": 14,
+    "failures": []
+  },
+  "R0.4c": {
+    "passed": 6,
+    "total": 10,
+    "failures": [
+      "R04-TRANSIENT-OBLIQUE",
+      "R04-AMBIGUOUS-UNBESTIMMT",
+      "R04A-BOUNDARY-LAYER-STUDY",
+      "R04B-COUNTEREXAMPLES"
+    ]
+  },
+  "R0.5c": {
+    "passed": 12,
+    "total": 13,
+    "failures": [
+      "R05-C5-MULTI-SWITCH-AND-REJECTED-ENERGY"
+    ]
+  }
+}

@@ -1,0 +1,5 @@
+{
+  "result": "BLOCKED",
+  "reason": "The system Chromium wrapper points to a missing executable; the cloud browser could not reach the private preview server. No browser/GPU smoke result is claimed.",
+  "testedInstead": "Vite preview HTTP request returned HTML and its JS/CSS assets, and the prepared local OpenCV runtime, status 200."
+}
