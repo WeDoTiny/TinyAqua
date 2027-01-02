@@ -5,6 +5,7 @@ import {
   type WebGPUProbeResult,
 } from '../services/webgpuRenderer';
 import { WORLD_SIZE, WaterEngine } from '../services/waterEngine';
+import type { CameraPresetId } from './WaterViewport3D';
 import type {
   GpuRuntimeDiagnostics,
   GraphicsSettings,
@@ -13,6 +14,16 @@ import type {
   TelemetrySample,
   ToolMode,
 } from '../types';
+
+const WEBGPU_CAMERA_PRESETS: Record<
+  CameraPresetId,
+  { yaw: number; pitch: number; dist: number; target: [number, number, number] }
+> = {
+  iso: { yaw: 0.78, pitch: 0.56, dist: 14.6, target: [0, 0.35, 0] },
+  top: { yaw: 0.01, pitch: 1.48, dist: 13.8, target: [0, 0, 0] },
+  side: { yaw: 0.01, pitch: 0.21, dist: 12.9, target: [0, 0.55, 0] },
+  closeup: { yaw: 0.77, pitch: 0.44, dist: 8.5, target: [0, 0.4, 0] },
+};
 
 export type WebGPUViewport3DProps = {
   canvasRef: React.RefObject<HTMLCanvasElement | null>;
@@ -33,9 +44,11 @@ export type WebGPUViewport3DProps = {
   terrainRaise: boolean;
   onObstaclesChanged?: () => void;
   onTiltChange?: (tiltX: number, tiltZ: number) => void;
+  cameraPreset?: CameraPresetId;
+  cameraPresetNonce?: number;
 };
 
-export const WebGPUViewport3D: React.FC<WebGPUViewport3DProps> = ({
+export const WebGPUViewport3D: React.FC<WebGPUViewport3DProps> = React.memo(({
   canvasRef,
   renderBeforeCaptureRef,
   engineRef,
@@ -54,6 +67,8 @@ export const WebGPUViewport3D: React.FC<WebGPUViewport3DProps> = ({
   terrainRaise,
   onObstaclesChanged,
   onTiltChange,
+  cameraPreset = 'iso',
+  cameraPresetNonce = 0,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const rendererRef = useRef<TinyAquaWebGPURenderer | null>(null);
@@ -102,6 +117,16 @@ export const WebGPUViewport3D: React.FC<WebGPUViewport3DProps> = ({
   const lastStepSignalRef = useRef(stepSignal);
 
   useEffect(() => {
+    if (cameraPresetNonce <= 0) return;
+    const spec = WEBGPU_CAMERA_PRESETS[cameraPreset] ?? WEBGPU_CAMERA_PRESETS.iso;
+    const c = camRef.current;
+    c.yaw = spec.yaw;
+    c.pitch = spec.pitch;
+    c.dist = spec.dist;
+    c.target.set(spec.target[0], spec.target[1], spec.target[2]);
+  }, [cameraPreset, cameraPresetNonce]);
+
+  useEffect(() => {
     const canvas = canvasRef.current;
     const container = containerRef.current;
     if (!canvas || !container) return;
@@ -113,7 +138,22 @@ export const WebGPUViewport3D: React.FC<WebGPUViewport3DProps> = ({
     let lastFrameTime = performance.now();
     let smoothedFps = 60;
     let lastTelemetryTime = 0;
+    let lastResizeAdjustTime = 0;
     let adaptiveScale = stateRef.current.graphics.renderScale;
+
+    let containerCssW = container.clientWidth || 640;
+    let containerCssH = container.clientHeight || 480;
+    const resizeObserver =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver((entries) => {
+            const rect = entries[0]?.contentRect;
+            if (rect && rect.width > 0 && rect.height > 0) {
+              containerCssW = rect.width;
+              containerCssH = rect.height;
+            }
+          })
+        : null;
+    resizeObserver?.observe(container);
 
     const updateCamPos = () => {
       const c = camRef.current;
@@ -127,14 +167,13 @@ export const WebGPUViewport3D: React.FC<WebGPUViewport3DProps> = ({
     updateCamPos();
 
     const syncCanvasSize = () => {
-      if (!renderer || !container || !canvas) return;
-      const rect = container.getBoundingClientRect();
+      if (!renderer || !canvas) return;
       const dpr = Math.min(2.0, window.devicePixelRatio || 1);
       const scale = stateRef.current.graphics.adaptiveResolution
         ? adaptiveScale
         : stateRef.current.graphics.renderScale;
-      const w = Math.max(64, Math.round(rect.width * dpr * scale));
-      const h = Math.max(64, Math.round(rect.height * dpr * scale));
+      const w = Math.max(64, Math.round(containerCssW * dpr * scale));
+      const h = Math.max(64, Math.round(containerCssH * dpr * scale));
       if (canvas.width !== w || canvas.height !== h) {
         canvas.width = w;
         canvas.height = h;
@@ -188,13 +227,18 @@ export const WebGPUViewport3D: React.FC<WebGPUViewport3DProps> = ({
           const st = stateRef.current;
           const engine = engineRef.current;
 
-          // 1. Adaptive render resolution (strictly visual, never alters simulation grid/dt)
+          // 1. Hysteresis-damped adaptive render resolution (cooldown >= 750ms avoids texture reallocation thrash)
           if (st.graphics.adaptiveResolution) {
             const targetScale = st.graphics.renderScale;
-            if (frameMs > 18.5 && adaptiveScale > 0.55) {
-              adaptiveScale = Math.max(0.55, adaptiveScale - 0.02);
-            } else if (frameMs < 13.5 && adaptiveScale < targetScale) {
-              adaptiveScale = Math.min(targetScale, adaptiveScale + 0.01);
+            const smoothedMs = 1000 / Math.max(10, smoothedFps);
+            if (now - lastResizeAdjustTime >= 750) {
+              if (smoothedMs > 22.0 && adaptiveScale > 0.6) {
+                adaptiveScale = Math.max(0.6, Number((adaptiveScale - 0.05).toFixed(2)));
+                lastResizeAdjustTime = now;
+              } else if (smoothedMs < 13.0 && adaptiveScale < targetScale) {
+                adaptiveScale = Math.min(targetScale, Number((adaptiveScale + 0.05).toFixed(2)));
+                lastResizeAdjustTime = now;
+              }
             }
           } else {
             adaptiveScale = st.graphics.renderScale;
@@ -223,7 +267,7 @@ export const WebGPUViewport3D: React.FC<WebGPUViewport3DProps> = ({
           }
 
           // 3. Emit active WebGPU diagnostics ONLY after at least one error-free GPU frame is verified
-          if (renderer.isFrameVerified() && now - lastTelemetryTime >= 240) {
+          if (renderer.isFrameVerified() && now - lastTelemetryTime >= 420) {
             lastTelemetryTime = now;
             st.onDiagnostics(
               renderer.getDiagnostics(
@@ -253,6 +297,7 @@ export const WebGPUViewport3D: React.FC<WebGPUViewport3DProps> = ({
     return () => {
       cancelled = true;
       cancelAnimationFrame(rafId);
+      resizeObserver?.disconnect();
       if (renderBeforeCaptureRef) renderBeforeCaptureRef.current = null;
       rendererRef.current?.dispose();
       rendererRef.current = null;
@@ -378,4 +423,4 @@ export const WebGPUViewport3D: React.FC<WebGPUViewport3DProps> = ({
       />
     </div>
   );
-};
+});

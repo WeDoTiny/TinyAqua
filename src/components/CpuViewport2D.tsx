@@ -114,7 +114,13 @@ export const CpuViewport2D: React.FC<CpuViewport2DProps> = ({
         for (let x = 0; x < n; x++) {
           const idx = z * n + x;
           if (eng.obstacle[idx]) {
-            ctx.fillStyle = '#475569';
+            const wd = eng.water[idx];
+            if (wd > 0.01) {
+              const t = Math.min(1, wd / 0.45);
+              ctx.fillStyle = `rgb(${Math.round(56 + t * 20)}, ${Math.round(138 + t * 68)}, ${Math.round(188 + t * 55)})`;
+            } else {
+              ctx.fillStyle = '#475569';
+            }
           } else {
             const wd = eng.water[idx];
             const b = eng.terrain[idx];
@@ -126,9 +132,30 @@ export const CpuViewport2D: React.FC<CpuViewport2DProps> = ({
               const spd = Math.hypot(eng.velX[idx], eng.velZ[idx]);
               const t = Math.min(1, spd / 4.5);
               ctx.fillStyle = `rgb(${Math.round(20 + t * 50)}, ${Math.round(70 + t * 170)}, ${Math.round(140 + t * 30)})`;
+            } else if (st.config.renderMode === 'froude') {
+              const spd = Math.hypot(eng.velX[idx], eng.velZ[idx]);
+              const fr = spd / Math.sqrt(Math.max(0.04, st.config.gravity * wd));
+              if (Math.abs(fr - 1.0) < 0.08) {
+                ctx.fillStyle = '#fef3c7';
+              } else if (fr < 1.0) {
+                const t = Math.min(1, fr);
+                ctx.fillStyle = `rgb(${Math.round(18 + t * 22)}, ${Math.round(44 + t * 145)}, ${Math.round(135 + t * 90)})`;
+              } else {
+                const t = Math.min(1, (fr - 1.0) / 1.4);
+                ctx.fillStyle = `rgb(${Math.round(240 + t * 15)}, ${Math.round(165 - t * 115)}, ${Math.round(26 + t * 28)})`;
+              }
             } else if (st.config.renderMode === 'pressure') {
               const t = Math.min(1, wd / 1.8);
               ctx.fillStyle = `rgb(${Math.round(30 + t * 215)}, ${Math.round(90 - t * 20)}, ${Math.round(180 - t * 140)})`;
+            } else if (st.config.renderMode === 'molecular') {
+              if (st.config.temperatureC >= 99) {
+                ctx.fillStyle = '#fb923c';
+              } else if (ice > 0.02 || st.config.temperatureC <= 0) {
+                ctx.fillStyle = '#bae6fd';
+              } else {
+                const t = Math.max(0, Math.min(1, (st.config.waterDensity - 850) / 400 + wd * 0.12));
+                ctx.fillStyle = `rgb(${Math.round(18 + t * 180)}, ${Math.round(70 + t * 145)}, ${Math.round(165 + (1 - t) * 70)})`;
+              }
             } else if (ice > 0.02 || st.config.temperatureC <= 0) {
               ctx.fillStyle = '#bae6fd';
             } else {
@@ -187,7 +214,7 @@ export const CpuViewport2D: React.FC<CpuViewport2DProps> = ({
       ctx.moveTo(cx0, cy0 + crossH);
       for (let x = 0; x < n; x++) {
         const idx = zMid * n + x;
-        const eta = Math.min(2.6, eng.terrain[idx] + eng.water[idx]);
+        const eta = Math.min(2.6, eng.getEffectiveBed(idx) + eng.water[idx]);
         const px = cx0 + (x / (n - 1)) * mapSize;
         const py = cy0 + crossH - (eta / 2.6) * (crossH - 8);
         ctx.lineTo(px, py);
@@ -201,7 +228,7 @@ export const CpuViewport2D: React.FC<CpuViewport2DProps> = ({
       ctx.moveTo(cx0, cy0 + crossH);
       for (let x = 0; x < n; x++) {
         const idx = zMid * n + x;
-        const b = Math.min(2.6, eng.terrain[idx]);
+        const b = Math.min(2.6, eng.getEffectiveBed(idx));
         const px = cx0 + (x / (n - 1)) * mapSize;
         const py = cy0 + crossH - (b / 2.6) * (crossH - 8);
         ctx.lineTo(px, py);

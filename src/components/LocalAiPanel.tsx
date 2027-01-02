@@ -16,16 +16,20 @@ import {
   Trash2,
   Wand2,
 } from 'lucide-react';
-import { IMAGE_MODEL_OPTIONS } from '../constants';
 import {
   classifyHandGesture,
   createLocalHandLandmarker,
   estimateDepthHeightmap,
   extractFloorplanObstacles,
-  generateAiScenarioSpec,
   type AiScenarioSpec,
   type HandGestureType,
 } from '../services/localAiService';
+import {
+  deriveSeedFromPrompt,
+  generateProceduralHeightmap,
+  parseLocalScenarioPrompt,
+  renderHeightmapPreviewDataUrl,
+} from '../services/localScenarioParser';
 import { WORLD_SIZE, type WaterEngine } from '../services/waterEngine';
 import type {
   LocalAiPersistedState,
@@ -77,6 +81,8 @@ export function LocalAiPanel({
   const [scenarioAerialRunning, setScenarioAerialRunning] = useState(false);
   const [scenarioStatus, setScenarioStatus] = useState<string | null>(null);
   const [scenarioError, setScenarioError] = useState<string | null>(null);
+  const [proceduralPreview, setProceduralPreview] = useState<string | null>(null);
+  const [proceduralStats, setProceduralStats] = useState<string | null>(null);
   const [lastGenerated, setLastGenerated] = useState<{
     spec: AiScenarioSpec;
     heightmapMedia: PersistedMediaRef | null;
@@ -144,6 +150,7 @@ export function LocalAiPanel({
       id: 'local-ai-depth-drop',
       filter: 'image',
       onHoverChange: setDepthHover,
+      onError: setDepthError,
       onDrop: (media) => {
         setDepthPreview(null);
         setDepthError(null);
@@ -162,6 +169,7 @@ export function LocalAiPanel({
       id: 'local-ai-cv-drop',
       filter: 'image',
       onHoverChange: setCvHover,
+      onError: setCvError,
       onDrop: (media) => {
         setCvPreview(null);
         setCvError(null);
@@ -444,15 +452,17 @@ export function LocalAiPanel({
     if (!prompt || scenarioRunning || scenarioAerialRunning) return;
     setScenarioRunning(true);
     setScenarioError(null);
-    setScenarioStatus('Analysiere Beschreibung & berechne Physik-Setup…');
+    setScenarioStatus('Analysiere Beschreibung lokal & berechne Physik-Setup…');
     try {
-      const spec = await generateAiScenarioSpec(prompt);
+      const spec = parseLocalScenarioPrompt(prompt);
       onApplyAiScenario(spec);
       setLastGenerated({ spec, heightmapMedia: null });
-      setScenarioStatus(`Aktiviert: ${spec.name} (${spec.temperatureC} °C, ${spec.obstacleLayout})`);
+      setScenarioStatus(
+        `Aktiviert: ${spec.name} (${spec.temperatureC} °C, Gelände: ${spec.terrainType}, Struktur: ${spec.obstacleLayout})`,
+      );
     } catch (err) {
       setScenarioError(
-        err instanceof Error ? err.message : 'KI-Szenario konnte nicht erstellt werden.',
+        err instanceof Error ? err.message : 'Szenario konnte nicht ausgewertet werden.',
       );
       setScenarioStatus(null);
     } finally {
@@ -460,62 +470,45 @@ export function LocalAiPanel({
     }
   };
 
-  const handleGenerateAerialTerrain = async () => {
+  const handleGenerateProceduralTerrain = async () => {
     const prompt = aiState.scenarioPrompt.trim();
     if (!prompt || scenarioRunning || scenarioAerialRunning) return;
     setScenarioAerialRunning(true);
     setScenarioError(null);
-    setScenarioStatus('1/3: Entwerfe Szenario & Luftbild-Prompt…');
+    setScenarioStatus('Erzeuge deterministisches 3D-Relief aus Beschreibung…');
     try {
-      const spec = await generateAiScenarioSpec(prompt);
+      const t0 = performance.now();
+      const spec = parseLocalScenarioPrompt(prompt);
       onApplyAiScenario(spec);
-      const chosenModel = aiState.imageModel || '🍌 Nano Banana 3';
-      setScenarioStatus(`2/3: Generiere Top-Down-Luftbild (${chosenModel})…`);
-      const generated = await Flow.generate.image({
-        prompt: spec.aerialImagePrompt,
-        aspectRatio: '1:1',
-        modelDisplayName: chosenModel,
+      const seed = deriveSeedFromPrompt(prompt);
+      const generated = generateProceduralHeightmap({
+        terrainType: spec.terrainType,
+        gridSize: configRef.current.gridSize,
+        seed,
+        heightScale: aiState.depthHeightScale,
+        invert: aiState.depthInvert,
       });
-      const mediaRef: PersistedMediaRef = {
-        mediaId: generated.mediaId,
-        mimeType: 'image/png',
-        name: `KI-Luftbild: ${spec.name}`,
-      };
-      // Persist mediaId immediately per storage rules
-      onUpdateAiState({
-        depthMedia: mediaRef,
-      });
-      setScenarioStatus('3/3: Lokale Tiefen-KI formt 3D-Terrain…');
-      const { base64, mimeType } = await Flow.media.getBase64({
-        mediaId: generated.mediaId,
-      });
-      const dataUrl = `data:${mimeType};base64,${base64}`;
-      const res = await estimateDepthHeightmap(
-        dataUrl,
-        configRef.current.gridSize,
-        {
-          heightScale: aiState.depthHeightScale,
-          invert: aiState.depthInvert,
-          smoothPasses: 2,
-        },
-        (pct) => setDepthProgress(pct),
-      );
       engineRef.current.applyHeightmap(
-        res.heightmap,
-        res.gridSize,
+        generated.heightmap,
+        generated.gridSize,
         configRef.current,
         spec.initialWaterLevel,
       );
-      setDepthPreview(res.previewDataUrl);
-      setDepthStats(
-        `${res.gridSize}×${res.gridSize} Höhenkarte • ${Math.round(res.inferenceMs)} ms lokal`,
+      const preview = renderHeightmapPreviewDataUrl(
+        generated.heightmap,
+        generated.gridSize,
       );
-      setLastGenerated({ spec, heightmapMedia: mediaRef });
-      setScenarioStatus(`3D-Luftbild-Terrain aktiv: ${spec.name}`);
-      onEngineMutated(`KI-Luftbild → 3D-Terrain geladen (${spec.name})`);
+      setProceduralPreview(preview);
+      const elapsedMs = Math.max(1, Math.round(performance.now() - t0));
+      setProceduralStats(
+        `${generated.gridSize}×${generated.gridSize} Prozedural-Relief • ${elapsedMs} ms lokal (Seed ${seed % 10000})`,
+      );
+      setLastGenerated({ spec, heightmapMedia: null });
+      setScenarioStatus(`Prozedurales 3D-Terrain aktiv: ${spec.name}`);
+      onEngineMutated(`Lokales 3D-Terrain geladen (${spec.name})`);
     } catch (err) {
       setScenarioError(
-        err instanceof Error ? err.message : 'Luftbild-Terrain konnte nicht erzeugt werden.',
+        err instanceof Error ? err.message : 'Prozedurales Terrain konnte nicht erzeugt werden.',
       );
       setScenarioStatus(null);
     } finally {
@@ -528,24 +521,28 @@ export function LocalAiPanel({
       <div className="rounded-xl bg-cyan-500/10 border border-cyan-500/30 p-2.5 flex items-start gap-2">
         <Cpu size={15} className="text-cyan-300 shrink-0 mt-0.5" />
         <div className="text-[11px] text-cyan-100/90 leading-snug">
-          <span className="font-semibold text-cyan-200">KI-Szenario-Generator &amp; lokale Browser-KI (0 Credits):</span>{' '}
-          Szenarien per Text erzeugen oder Fotos/Grundrisse/Handgesten lokal in WebGPU/WASM verarbeiten.
+          <span className="font-semibold text-cyan-200">Offline-Szenario-Labor &amp; lokale Browser-KI (100 % lokal):</span>{' '}
+          Szenarien per Text erzeugen, eigene PBR-Fotos laden oder Tiefenkarten/Grundrisse/Handgesten direkt in WebGPU/WASM verarbeiten.
         </div>
       </div>
 
-      {/* 0. KI-SZENARIO-GENERATOR */}
+      {/* 0. LOKALER SZENARIO-PARSER & PROZEDURALES TERRAIN */}
       <section className="rounded-xl bg-slate-900/70 border border-indigo-500/30 p-3 space-y-2.5">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-1.5 text-xs font-bold text-indigo-300">
             <Wand2 size={14} />
-            <span>KI-Szenario-Generator (Flow-only)</span>
+            <span>Lokaler Szenario-Parser (Offline)</span>
           </div>
           <span className="text-[9px] px-1.5 py-0.5 rounded bg-indigo-500/15 text-indigo-200">
-            Text → 3D-Setup
+            Regelbasiert · 0 Cloud
           </span>
         </div>
 
-        <p className="text-xs text-amber-300">Cloud-Text- und Bildgenerierung ist in dieser eigenständigen Ausgabe nicht verfügbar. Lokale Analysefunktionen sind davon unabhängig.</p>
+        <p className="text-[11px] text-slate-400 leading-snug">
+          Wertet deutsche &amp; englische Experimentbeschreibungen (Temperatur,
+          Geländeform, Bauwerke, Regen/Wind, Dammbruch, Tsunami) deterministisch
+          direkt im Browser aus.
+        </p>
         <textarea
           rows={2}
           value={aiState.scenarioPrompt}
@@ -567,48 +564,21 @@ export function LocalAiPanel({
           ))}
         </div>
 
-        {/* Bildmodell-Auswahl für 3D-Luftbild-Terrain */}
-        <div className="space-y-1">
-          <div className="text-[10px] font-medium text-slate-400">
-            Bildmodell für 3D-Luftbild-Terrain
-          </div>
-          <div className="grid grid-cols-3 gap-1">
-            {IMAGE_MODEL_OPTIONS.map((m) => {
-              const active = (aiState.imageModel || '🍌 Nano Banana 3') === m.id;
-              return (
-                <button
-                  key={m.id}
-                  type="button"
-                  onClick={() => onUpdateAiState({ imageModel: m.id })}
-                  className={`px-1.5 py-1 rounded-lg border text-center transition-colors cursor-pointer ${
-                    active
-                      ? 'bg-cyan-500/20 border-cyan-400 text-cyan-100'
-                      : 'bg-slate-950/70 border-slate-800 text-slate-400 hover:text-slate-200 hover:border-slate-700'
-                  }`}
-                >
-                  <div className="text-[10px] font-semibold truncate">{m.label}</div>
-                  <div className="text-[8px] opacity-75">{m.tag}</div>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-
         <div className="grid grid-cols-2 gap-1.5">
           <button
             type="button"
-            disabled={true}
+            disabled={!aiState.scenarioPrompt.trim() || scenarioRunning || scenarioAerialRunning}
             onClick={() => void handleGenerateScenario()}
             className="flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg text-[11px] font-semibold bg-indigo-500/25 text-indigo-100 border border-indigo-400/50 hover:bg-indigo-500/35 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
           >
             {scenarioRunning ? <RefreshCw size={12} className="animate-spin" /> : <Wand2 size={12} />}
-            <span>{scenarioRunning ? 'Erzeuge…' : 'Szenario anwenden'}</span>
+            <span>{scenarioRunning ? 'Wende an…' : 'Szenario anwenden'}</span>
           </button>
           <button
             type="button"
-            disabled={true}
-            onClick={() => void handleGenerateAerialTerrain()}
-            title={`Generiert ein Luftbild mit ${aiState.imageModel || '🍌 Nano Banana 3'} und formt daraus per lokaler Tiefen-KI echtes 3D-Terrain`}
+            disabled={!aiState.scenarioPrompt.trim() || scenarioRunning || scenarioAerialRunning}
+            onClick={() => void handleGenerateProceduralTerrain()}
+            title="Formt ein deterministisches prozedurales 3D-Höhenprofil passend zur Beschreibung"
             className="flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg text-[11px] font-semibold bg-cyan-500/20 text-cyan-100 border border-cyan-400/45 hover:bg-cyan-500/30 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
           >
             {scenarioAerialRunning ? (
@@ -616,7 +586,7 @@ export function LocalAiPanel({
             ) : (
               <Sparkles size={12} />
             )}
-            <span>{scenarioAerialRunning ? 'Generiere…' : '3D-Luftbild-Terrain'}</span>
+            <span>{scenarioAerialRunning ? 'Erzeuge…' : '3D-Relief formen'}</span>
           </button>
         </div>
 
@@ -634,6 +604,18 @@ export function LocalAiPanel({
           </button>
         )}
 
+        {proceduralPreview && (
+          <div className="space-y-1">
+            <img
+              src={proceduralPreview}
+              alt="Prozedurales 3D-Höhenprofil"
+              className="w-full h-20 object-cover rounded-lg border border-slate-700"
+            />
+            {proceduralStats && (
+              <div className="text-[10px] text-cyan-300">{proceduralStats}</div>
+            )}
+          </div>
+        )}
         {scenarioStatus && (
           <div className="text-[11px] text-indigo-200 bg-indigo-500/10 border border-indigo-500/30 rounded-lg px-2.5 py-1.5">
             {scenarioStatus}
@@ -646,12 +628,12 @@ export function LocalAiPanel({
         )}
       </section>
 
-      {/* 0B. FOTOREALISTISCHE KI-TEXTUREN (ECHTE PBR-FOTOS) */}
+      {/* 0B. EIGENE PBR-FOTO-TEXTUREN (LOKAL VOM GERÄT) */}
       <section className="rounded-xl bg-slate-900/70 border border-amber-500/30 p-3 space-y-2.5">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-1.5 text-xs font-bold text-amber-300">
-            <Sparkles size={14} />
-            <span>Fotorealistische KI-Texturen (PBR)</span>
+            <ImagePlus size={14} />
+            <span>Eigene PBR-Texturen (Lokal)</span>
           </div>
           {(aiState.aiTerrainTex || aiState.aiConcreteTex || aiState.aiAsphaltTex) && (
             <button
@@ -671,7 +653,8 @@ export function LocalAiPanel({
           )}
         </div>
         <p className="text-[11px] text-slate-400 leading-snug">
-          Cloud-Texturgenerierung ist hier nicht verfügbar. Die prozeduralen PBR-Texturen stehen weiterhin zur Verfügung.
+          Lade eigene Textur-Fotos vom Gerät — TinyAqua berechnet daraus lokal
+          Albedo-, Normal- und Roughness-Maps für die 3D-Szene.
         </p>
         <div className="grid grid-cols-3 gap-1.5">
           {(
@@ -680,24 +663,18 @@ export function LocalAiPanel({
                 slot: 'terrain' as const,
                 label: 'Flussbett & Fels',
                 active: Boolean(aiState.aiTerrainTex),
-                prompt:
-                  'Seamless tileable top-down orthographic macro photograph of natural river pebbles, wet alpine granite gravel, and weathered stone cobbles, flat even overcast studio lighting, no cast shadows, ultra sharp 8k PBR albedo texture, no text',
                 stateKey: 'aiTerrainTex' as const,
               },
               {
                 slot: 'concrete' as const,
                 label: 'Beton & Damm',
                 active: Boolean(aiState.aiConcreteTex),
-                prompt:
-                  'Seamless tileable front-facing orthographic photograph of weathered raw architectural concrete dam wall with subtle formwork seams, mineral pores, and light damp water patina, flat even overcast lighting, no harsh shadows, ultra sharp PBR albedo texture, no text',
                 stateKey: 'aiConcreteTex' as const,
               },
               {
                 slot: 'asphalt' as const,
                 label: 'Asphalt & Brücke',
                 active: Boolean(aiState.aiAsphaltTex),
-                prompt:
-                  'Seamless tileable top-down orthographic photograph of realistic weathered dark road asphalt with fine crushed granite mineral aggregate and subtle worn texture, flat even overcast lighting, no cast shadows, ultra sharp PBR albedo texture, no text',
                 stateKey: 'aiAsphaltTex' as const,
               },
             ] as const
@@ -707,36 +684,32 @@ export function LocalAiPanel({
               <button
                 key={item.slot}
                 type="button"
-                disabled={true}
+                disabled={busy}
                 onClick={async () => {
                   setTexGenSlot(item.slot);
                   setTexGenError(null);
                   try {
-                    const model = aiState.imageModel || '🍌 Nano Banana 3';
-                    const res = await Flow.generate.image({
-                      prompt: item.prompt,
-                      aspectRatio: '1:1',
-                      modelDisplayName: model,
-                    });
+                    const picked = await Flow.media.select({ filter: 'image' });
+                    if (!picked) return;
                     onUpdateAiState({
                       [item.stateKey]: {
-                        mediaId: res.mediaId,
-                        mimeType: 'image/png',
-                        name: `PBR ${item.label}`,
+                        mediaId: picked.mediaId,
+                        mimeType: picked.mimeType || 'image/png',
+                        name: picked.name || `PBR ${item.label}`,
                       },
                     });
-                    onEngineMutated(`Foto-Textur „${item.label}“ aktiviert`);
+                    onEngineMutated(`Lokale PBR-Textur „${item.label}“ aktiviert`);
                   } catch (err) {
                     setTexGenError(
                       err instanceof Error
                         ? err.message
-                        : `Textur „${item.label}“ konnte nicht erzeugt werden.`,
+                        : `Textur „${item.label}“ konnte nicht geladen werden.`,
                     );
                   } finally {
                     setTexGenSlot(null);
                   }
                 }}
-                className={`px-2 py-2 rounded-lg border text-center transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+                className={`px-2 py-2 rounded-lg border text-center transition-colors cursor-pointer disabled:opacity-45 ${
                   item.active
                     ? 'bg-amber-500/20 border-amber-400 text-amber-100'
                     : 'bg-slate-950/75 border-slate-800 text-slate-300 hover:border-amber-400/50 hover:text-white'
@@ -747,7 +720,7 @@ export function LocalAiPanel({
                   <span className="truncate">{item.label}</span>
                 </div>
                 <div className="text-[9px] mt-0.5 opacity-75">
-                  {busy ? 'Generiere…' : item.active ? 'Foto aktiv' : 'Foto erzeugen'}
+                  {busy ? 'Lade…' : item.active ? 'Foto aktiv' : 'Bild laden'}
                 </div>
               </button>
             );

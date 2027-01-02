@@ -1,3 +1,5 @@
+import type { HydrodynamicImpactMetrics } from './services/hydrodynamicImpact';
+
 export type SolverMode =
   | 'swe'
   | 'sph'
@@ -12,6 +14,8 @@ export type RenderMode =
   | 'toon'
   | 'pressure'
   | 'velocity'
+  | 'froude'
+  | 'molecular'
   | 'erosion'
   | 'wireframe';
 
@@ -149,6 +153,8 @@ export type TelemetrySample = {
   evaporationRateLs: number;
   kineticEnergyJ: number;
   triangles: number;
+  maxFroude?: number;
+  impact?: HydrodynamicImpactMetrics;
   conservation: ConservationMetrics;
   analytical: AnalyticalReference;
   voxelStats: VoxelStats;

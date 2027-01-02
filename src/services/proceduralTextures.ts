@@ -197,6 +197,72 @@ export type PbrTextureSet = {
 };
 
 /**
+ * Ultra-lightweight 16x16 neutral PBR placeholder (< 0.2 ms) upgraded asynchronously
+ * with photorealistic PBR scans so startup never stalls on procedural Voronoi/FBM synthesis.
+ */
+export function createPlaceholderPbrSet(
+  hexColor = '#8a949e',
+  roughness = 0.72,
+  repeat = 2,
+): PbrTextureSet {
+  const size = 16;
+
+  const colCanvas = document.createElement('canvas');
+  colCanvas.width = size;
+  colCanvas.height = size;
+  const cCtx = colCanvas.getContext('2d');
+  if (cCtx) {
+    cCtx.fillStyle = hexColor;
+    cCtx.fillRect(0, 0, size, size);
+  }
+
+  const nrmCanvas = document.createElement('canvas');
+  nrmCanvas.width = size;
+  nrmCanvas.height = size;
+  const nCtx = nrmCanvas.getContext('2d');
+  if (nCtx) {
+    nCtx.fillStyle = 'rgb(128,128,255)';
+    nCtx.fillRect(0, 0, size, size);
+  }
+
+  const rghCanvas = document.createElement('canvas');
+  rghCanvas.width = size;
+  rghCanvas.height = size;
+  const rCtx = rghCanvas.getContext('2d');
+  if (rCtx) {
+    const g = Math.max(0, Math.min(255, Math.round(roughness * 255)));
+    rCtx.fillStyle = `rgb(${g},${g},${g})`;
+    rCtx.fillRect(0, 0, size, size);
+  }
+
+  const configure = (canvas: HTMLCanvasElement, isColor: boolean): THREE.CanvasTexture => {
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.wrapS = THREE.RepeatWrapping;
+    tex.wrapT = THREE.RepeatWrapping;
+    tex.repeat.set(repeat, repeat);
+    tex.anisotropy = 4;
+    if (isColor) tex.colorSpace = THREE.SRGBColorSpace;
+    tex.needsUpdate = true;
+    return tex;
+  };
+
+  const map = configure(colCanvas, true);
+  const normalMap = configure(nrmCanvas, false);
+  const roughnessMap = configure(rghCanvas, false);
+
+  return {
+    map,
+    normalMap,
+    roughnessMap,
+    dispose: () => {
+      map.dispose();
+      normalMap.dispose();
+      roughnessMap.dispose();
+    },
+  };
+}
+
+/**
  * 512x512 Photorealistic weathered hydraulic concrete PBR set (albedo + Sobel normal + roughness)
  * with wood-imprinted formwork panels, tie-rod rust drips, Voronoi hairline cracks, and damp algae waterline.
  */
@@ -774,16 +840,24 @@ export function createWaterNormalTexture(): THREE.CanvasTexture {
     const v = y / size;
     for (let x = 0; x < size; x++) {
       const u = x / size;
-      const f1 = tileFbm(u, v, 5, 4, 709);
-      const f2 = tileFbm(u + 0.31, v + 0.67, 14, 3, 743);
+      // Multi-band organic capillary + gravity ripple spectrum (zero grid repetition)
+      const fMacro = tileFbm(u, v, 4, 4, 709);
+      const fMid = tileFbm(u + 0.31, v + 0.67, 10, 4, 743);
+      const fCap = tileFbm(u + 0.73, v + 0.19, 24, 3, 811);
       const swell =
-        Math.sin((u * 2 + v * 1) * Math.PI * 2) * 0.13 +
-        Math.cos((u * 1 - v * 3) * Math.PI * 2) * 0.10 +
-        Math.sin((u * 5 + v * 4) * Math.PI * 2) * 0.045;
-      height[y * size + x] = 0.5 + (f1 - 0.5) * 0.48 + (f2 - 0.5) * 0.36 + swell;
+        Math.sin((u * 2 + v * 1) * Math.PI * 2) * 0.11 +
+        Math.cos((u * 1 - v * 3) * Math.PI * 2) * 0.085 +
+        Math.sin((u * 5 + v * 4) * Math.PI * 2) * 0.042 +
+        Math.cos((u * 7 - v * 6) * Math.PI * 2) * 0.022;
+      height[y * size + x] =
+        0.5 +
+        (fMacro - 0.5) * 0.42 +
+        (fMid - 0.5) * 0.34 +
+        (fCap - 0.5) * 0.19 +
+        swell;
     }
   }
-  return buildNormalMapFromHeight(height, size, 3.4, true, true);
+  return buildNormalMapFromHeight(height, size, 3.8, true, true);
 }
 
 /**
@@ -905,6 +979,8 @@ export function updatePerimeterSkirt(
   terrain: Float32Array,
   water: Float32Array | null,
   floorY: number,
+  obstacle?: Uint8Array | null,
+  obstacleTop?: Float32Array | null,
 ): void {
   const pos = geo.attributes.position as THREE.BufferAttribute;
   if (pos.count !== 4 * n * 2) return;
@@ -921,9 +997,12 @@ export function updatePerimeterSkirt(
       const b = terrain[gridIdx];
       if (water) {
         const h = water[gridIdx];
-        const topY = h > 0.008 ? b + h : b;
+        const isObs = obstacle ? obstacle[gridIdx] !== 0 : false;
+        const effBed =
+          isObs && obstacleTop && obstacleTop[gridIdx] > b ? obstacleTop[gridIdx] : b;
+        const topY = h > 0.008 ? effBed + h : b;
         pos.setY(baseV + i * 2, topY);
-        pos.setY(baseV + i * 2 + 1, b);
+        pos.setY(baseV + i * 2 + 1, isObs && h > 0.008 ? effBed : b);
       } else {
         pos.setY(baseV + i * 2, b);
         pos.setY(baseV + i * 2 + 1, Math.min(b - 0.02, floorY));
@@ -934,18 +1013,236 @@ export function updatePerimeterSkirt(
 }
 
 /**
- * Converts a real photographic image (data URL or blob URL) into a full 512x512 PBR texture set
- * (sRGB albedo map + Sobel tangent-space normalMap + luminance-derived roughnessMap) with 16x anisotropy.
+ * Computes multi-scale tangent-space Normal Map (fine detail + macro relief) and calibrated Roughness Map
+ * directly into target HTMLCanvasElements so existing THREE.CanvasTextures can be upgraded in-place.
+ */
+function writeMultiScaleNormalAndRoughness(
+  height: Float32Array,
+  rough: Float32Array,
+  size: number,
+  strength: number,
+  nrmCanvas: HTMLCanvasElement,
+  rghCanvas: HTMLCanvasElement,
+): void {
+  const tmp = new Float32Array(size * size);
+  const macro = new Float32Array(size * size);
+  const isPow2 = (size & (size - 1)) === 0;
+  const mask = size - 1;
+  const wrap = isPow2
+    ? (v: number) => v & mask
+    : (v: number) => ((v % size) + size) % size;
+
+  for (let y = 0; y < size; y++) {
+    const row = y * size;
+    for (let x = 0; x < size; x++) {
+      tmp[row + x] =
+        (height[row + wrap(x - 2)] +
+          height[row + wrap(x - 1)] * 2 +
+          height[row + x] * 3 +
+          height[row + wrap(x + 1)] * 2 +
+          height[row + wrap(x + 2)]) *
+        (1 / 9);
+    }
+  }
+
+  for (let y = 0; y < size; y++) {
+    const r0 = wrap(y - 2) * size;
+    const r1 = wrap(y - 1) * size;
+    const r2 = y * size;
+    const r3 = wrap(y + 1) * size;
+    const r4 = wrap(y + 2) * size;
+    for (let x = 0; x < size; x++) {
+      macro[r2 + x] =
+        (tmp[r0 + x] + tmp[r1 + x] * 2 + tmp[r2 + x] * 3 + tmp[r3 + x] * 2 + tmp[r4 + x]) *
+        (1 / 9);
+    }
+  }
+
+  nrmCanvas.width = size;
+  nrmCanvas.height = size;
+  const nCtx = nrmCanvas.getContext('2d');
+  if (nCtx) {
+    const nImg = nCtx.createImageData(size, size);
+    const nData = nImg.data;
+    const xM1 = new Int32Array(size);
+    const xP1 = new Int32Array(size);
+    const xM2 = new Int32Array(size);
+    const xP2 = new Int32Array(size);
+    for (let x = 0; x < size; x++) {
+      xM1[x] = wrap(x - 1);
+      xP1[x] = wrap(x + 1);
+      xM2[x] = wrap(x - 2);
+      xP2[x] = wrap(x + 2);
+    }
+
+    const fineWeight = 0.58 * strength;
+    const macroWeight = 0.42 * strength;
+
+    for (let y = 0; y < size; y++) {
+      const yM1 = wrap(y - 1) * size;
+      const y0 = y * size;
+      const yP1 = wrap(y + 1) * size;
+      const yM2 = wrap(y - 2) * size;
+      const yP2 = wrap(y + 2) * size;
+
+      for (let x = 0; x < size; x++) {
+        const xm1 = xM1[x];
+        const xp1 = xP1[x];
+        const xm2 = xM2[x];
+        const xp2 = xP2[x];
+
+        const fTL = height[yM1 + xm1];
+        const fT = height[yM1 + x];
+        const fTR = height[yM1 + xp1];
+        const fL = height[y0 + xm1];
+        const fR = height[y0 + xp1];
+        const fBL = height[yP1 + xm1];
+        const fB = height[yP1 + x];
+        const fBR = height[yP1 + xp1];
+
+        const fDX = fTR + 2 * fR + fBR - (fTL + 2 * fL + fBL);
+        const fDY = fBL + 2 * fB + fBR - (fTL + 2 * fT + fTR);
+
+        const mTL = macro[yM2 + xm2];
+        const mT = macro[yM2 + x];
+        const mTR = macro[yM2 + xp2];
+        const mL = macro[y0 + xm2];
+        const mR = macro[y0 + xp2];
+        const mBL = macro[yP2 + xm2];
+        const mB = macro[yP2 + x];
+        const mBR = macro[yP2 + xp2];
+
+        const mDX = mTR + 2 * mR + mBR - (mTL + 2 * mL + mBL);
+        const mDY = mBL + 2 * mB + mBR - (mTL + 2 * mT + mTR);
+
+        const dX = fDX * fineWeight + mDX * macroWeight;
+        const dY = fDY * fineWeight + mDY * macroWeight;
+        const invLen = 1 / Math.sqrt(dX * dX + dY * dY + 1.0);
+
+        const idx = (y0 + x) << 2;
+        nData[idx] = ((-dX * invLen * 0.5 + 0.5) * 255 + 0.5) | 0;
+        nData[idx + 1] = ((dY * invLen * 0.5 + 0.5) * 255 + 0.5) | 0;
+        nData[idx + 2] = ((invLen * 0.5 + 0.5) * 255 + 0.5) | 0;
+        nData[idx + 3] = 255;
+      }
+    }
+    nCtx.putImageData(nImg, 0, 0);
+  }
+
+  rghCanvas.width = size;
+  rghCanvas.height = size;
+  const rCtx = rghCanvas.getContext('2d');
+  if (rCtx) {
+    const rImg = rCtx.createImageData(size, size);
+    const rData = rImg.data;
+    const total = size * size;
+    for (let i = 0; i < total; i++) {
+      let v = (rough[i] * 255 + 0.5) | 0;
+      if (v < 0) v = 0;
+      else if (v > 255) v = 255;
+      const p = i << 2;
+      rData[p] = v;
+      rData[p + 1] = v;
+      rData[p + 2] = v;
+      rData[p + 3] = 255;
+    }
+    rCtx.putImageData(rImg, 0, 0);
+  }
+}
+
+/**
+ * Upgrades an existing PbrTextureSet in-place from a real photographic PBR scan URL.
+ * Disposes old immutable WebGL2 storage whenever canvas dimensions change so GPU upload is 100% clean.
+ */
+export async function upgradePbrSetFromImageUrl(
+  target: PbrTextureSet,
+  imageUrl: string,
+  options?: {
+    size?: number;
+    normalStrength?: number;
+    minRough?: number;
+    maxRough?: number;
+    repeat?: number;
+  },
+): Promise<boolean> {
+  if (typeof document === 'undefined' || typeof Image === 'undefined') {
+    return false;
+  }
+  const img = await new Promise<HTMLImageElement | null>((resolve) => {
+    const el = new Image();
+    el.crossOrigin = 'anonymous';
+    el.onload = () => resolve(el);
+    el.onerror = () => resolve(null);
+    el.src = imageUrl;
+  });
+  if (!img) return false;
+
+  const size = options?.size ?? 512;
+  const colCanvas = target.map.image as HTMLCanvasElement;
+  const nrmCanvas = target.normalMap.image as HTMLCanvasElement;
+  const rghCanvas = target.roughnessMap.image as HTMLCanvasElement;
+  if (!colCanvas || !nrmCanvas || !rghCanvas) return false;
+
+  const resizedCol = colCanvas.width !== size || colCanvas.height !== size;
+  const resizedNrm = nrmCanvas.width !== size || nrmCanvas.height !== size;
+  const resizedRgh = rghCanvas.width !== size || rghCanvas.height !== size;
+
+  colCanvas.width = size;
+  colCanvas.height = size;
+  const ctx = colCanvas.getContext('2d');
+  if (!ctx) return false;
+
+  ctx.drawImage(img, 0, 0, size, size);
+  const imgData = ctx.getImageData(0, 0, size, size);
+  const d = imgData.data;
+  const height = new Float32Array(size * size);
+  const rough = new Float32Array(size * size);
+
+  const minR = options?.minRough ?? 0.36;
+  const maxR = options?.maxRough ?? 0.92;
+  const strength = options?.normalStrength ?? 3.8;
+
+  for (let i = 0; i < size * size; i++) {
+    const p = i * 4;
+    const lum = (0.299 * d[p] + 0.587 * d[p + 1] + 0.114 * d[p + 2]) / 255;
+    height[i] = lum;
+    rough[i] = Math.max(minR, Math.min(maxR, maxR - lum * (maxR - minR)));
+  }
+
+  writeMultiScaleNormalAndRoughness(height, rough, size, strength, nrmCanvas, rghCanvas);
+
+  const rep = options?.repeat;
+  if (rep && rep > 0) {
+    target.map.repeat.set(rep, rep);
+    target.normalMap.repeat.set(rep, rep);
+    target.roughnessMap.repeat.set(rep, rep);
+  }
+
+  if (resizedCol) target.map.dispose();
+  if (resizedNrm) target.normalMap.dispose();
+  if (resizedRgh) target.roughnessMap.dispose();
+
+  target.map.colorSpace = THREE.SRGBColorSpace;
+  target.map.needsUpdate = true;
+  target.normalMap.needsUpdate = true;
+  target.roughnessMap.needsUpdate = true;
+  return true;
+}
+
+/**
+ * Converts a real photographic image (data URL or blob URL) into a full PBR texture set
+ * (sRGB albedo map + multi-scale Sobel tangent-space normalMap + luminance-derived roughnessMap) with 16x anisotropy.
  */
 export async function buildPbrSetFromImageUrl(
   imageUrl: string,
   options?: {
+    size?: number;
     normalStrength?: number;
     minRough?: number;
     maxRough?: number;
   },
 ): Promise<PbrTextureSet> {
-  const size = 512;
+  const size = options?.size ?? 512;
   const img = await new Promise<HTMLImageElement>((resolve, reject) => {
     const el = new Image();
     el.crossOrigin = 'anonymous';
@@ -973,20 +1270,32 @@ export async function buildPbrSetFromImageUrl(
       const p = i * 4;
       const lum = (0.299 * d[p] + 0.587 * d[p + 1] + 0.114 * d[p + 2]) / 255;
       height[i] = lum;
-      // Brighter raised highlights tend to be slightly smoother; darker crevices rougher
       rough[i] = Math.max(minR, Math.min(maxR, maxR - lum * (maxR - minR)));
     }
   }
+
+  const nrmCanvas = document.createElement('canvas');
+  const rghCanvas = document.createElement('canvas');
+  writeMultiScaleNormalAndRoughness(height, rough, size, strength, nrmCanvas, rghCanvas);
 
   const map = new THREE.CanvasTexture(colCanvas);
   map.wrapS = THREE.RepeatWrapping;
   map.wrapT = THREE.RepeatWrapping;
   map.colorSpace = THREE.SRGBColorSpace;
-  map.anisotropy = 16;
+  map.anisotropy = 4;
   map.needsUpdate = true;
 
-  const normalMap = buildNormalMapFromHeight(height, size, strength, true, true);
-  const roughnessMap = buildRoughnessMap(rough, size, true, true);
+  const normalMap = new THREE.CanvasTexture(nrmCanvas);
+  normalMap.wrapS = THREE.RepeatWrapping;
+  normalMap.wrapT = THREE.RepeatWrapping;
+  normalMap.anisotropy = 4;
+  normalMap.needsUpdate = true;
+
+  const roughnessMap = new THREE.CanvasTexture(rghCanvas);
+  roughnessMap.wrapS = THREE.RepeatWrapping;
+  roughnessMap.wrapT = THREE.RepeatWrapping;
+  roughnessMap.anisotropy = 4;
+  roughnessMap.needsUpdate = true;
 
   return {
     map,
@@ -999,4 +1308,178 @@ export async function buildPbrSetFromImageUrl(
     },
   };
 }
+
+/**
+ * Pure multi-scale Sobel tangent-space normal + calibrated roughness packer (RGBA8: RGB=normal, A=roughness).
+ * Used by WebGPU PBR texture arrays so both WebGL2 and WebGPU share identical photographic surface micro-relief.
+ */
+export function computePackedNormalRoughness(
+  rgba: Uint8ClampedArray | Uint8Array,
+  size: number,
+  normalStrength = 3.6,
+  minRough = 0.36,
+  maxRough = 0.92,
+): Uint8Array {
+  const total = size * size;
+  const height = new Float32Array(total);
+  const rough = new Float32Array(total);
+  const span = maxRough - minRough;
+
+  for (let i = 0; i < total; i++) {
+    const p = i << 2;
+    const lum = (0.299 * rgba[p] + 0.587 * rgba[p + 1] + 0.114 * rgba[p + 2]) * (1 / 255);
+    height[i] = lum;
+    let r = maxRough - lum * span;
+    if (r < minRough) r = minRough;
+    else if (r > maxRough) r = maxRough;
+    rough[i] = r;
+  }
+
+  const tmp = new Float32Array(total);
+  const macro = new Float32Array(total);
+  const isPow2 = (size & (size - 1)) === 0;
+  const mask = size - 1;
+  const wrap = isPow2
+    ? (v: number) => v & mask
+    : (v: number) => ((v % size) + size) % size;
+
+  for (let y = 0; y < size; y++) {
+    const row = y * size;
+    for (let x = 0; x < size; x++) {
+      tmp[row + x] =
+        (height[row + wrap(x - 2)] +
+          height[row + wrap(x - 1)] * 2 +
+          height[row + x] * 3 +
+          height[row + wrap(x + 1)] * 2 +
+          height[row + wrap(x + 2)]) *
+        (1 / 9);
+    }
+  }
+
+  for (let y = 0; y < size; y++) {
+    const r0 = wrap(y - 2) * size;
+    const r1 = wrap(y - 1) * size;
+    const r2 = y * size;
+    const r3 = wrap(y + 1) * size;
+    const r4 = wrap(y + 2) * size;
+    for (let x = 0; x < size; x++) {
+      macro[r2 + x] =
+        (tmp[r0 + x] + tmp[r1 + x] * 2 + tmp[r2 + x] * 3 + tmp[r3 + x] * 2 + tmp[r4 + x]) *
+        (1 / 9);
+    }
+  }
+
+  const xM1 = new Int32Array(size);
+  const xP1 = new Int32Array(size);
+  const xM2 = new Int32Array(size);
+  const xP2 = new Int32Array(size);
+  for (let x = 0; x < size; x++) {
+    xM1[x] = wrap(x - 1);
+    xP1[x] = wrap(x + 1);
+    xM2[x] = wrap(x - 2);
+    xP2[x] = wrap(x + 2);
+  }
+
+  const out = new Uint8Array(total * 4);
+  const fineWeight = 0.58 * normalStrength;
+  const macroWeight = 0.42 * normalStrength;
+
+  for (let y = 0; y < size; y++) {
+    const yM1 = wrap(y - 1) * size;
+    const y0 = y * size;
+    const yP1 = wrap(y + 1) * size;
+    const yM2 = wrap(y - 2) * size;
+    const yP2 = wrap(y + 2) * size;
+
+    for (let x = 0; x < size; x++) {
+      const xm1 = xM1[x];
+      const xp1 = xP1[x];
+      const xm2 = xM2[x];
+      const xp2 = xP2[x];
+
+      const fDX =
+        height[yM1 + xp1] +
+        2 * height[y0 + xp1] +
+        height[yP1 + xp1] -
+        (height[yM1 + xm1] + 2 * height[y0 + xm1] + height[yP1 + xm1]);
+      const fDY =
+        height[yP1 + xm1] +
+        2 * height[yP1 + x] +
+        height[yP1 + xp1] -
+        (height[yM1 + xm1] + 2 * height[yM1 + x] + height[yM1 + xp1]);
+
+      const mDX =
+        macro[yM2 + xp2] +
+        2 * macro[y0 + xp2] +
+        macro[yP2 + xp2] -
+        (macro[yM2 + xm2] + 2 * macro[y0 + xm2] + macro[yP2 + xm2]);
+      const mDY =
+        macro[yP2 + xm2] +
+        2 * macro[yP2 + x] +
+        macro[yP2 + xp2] -
+        (macro[yM2 + xm2] + 2 * macro[yM2 + x] + macro[yM2 + xp2]);
+
+      const dX = fDX * fineWeight + mDX * macroWeight;
+      const dY = fDY * fineWeight + mDY * macroWeight;
+      const invLen = 1 / Math.sqrt(dX * dX + dY * dY + 1.0);
+
+      const idx = (y0 + x) << 2;
+      out[idx] = ((-dX * invLen * 0.5 + 0.5) * 255 + 0.5) | 0;
+      out[idx + 1] = ((dY * invLen * 0.5 + 0.5) * 255 + 0.5) | 0;
+      out[idx + 2] = ((invLen * 0.5 + 0.5) * 255 + 0.5) | 0;
+      let rByte = (rough[y0 + x] * 255 + 0.5) | 0;
+      if (rByte < 0) rByte = 0;
+      else if (rByte > 255) rByte = 255;
+      out[idx + 3] = rByte;
+    }
+  }
+  return out;
+}
+
+/**
+ * Loads a photorealistic PBR texture scan into tightly packed RGBA8 albedo and packed
+ * normal+roughness byte buffers ready for WebGPU `queue.writeTexture` array layer uploads.
+ */
+export async function loadPbrLayerPixels(
+  imageUrl: string,
+  options?: {
+    size?: number;
+    normalStrength?: number;
+    minRough?: number;
+    maxRough?: number;
+  },
+): Promise<{ albedo: Uint8Array; normalRough: Uint8Array } | null> {
+  if (typeof document === 'undefined' || typeof Image === 'undefined') {
+    return null;
+  }
+  const img = await new Promise<HTMLImageElement | null>((resolve) => {
+    const el = new Image();
+    el.crossOrigin = 'anonymous';
+    el.onload = () => resolve(el);
+    el.onerror = () => resolve(null);
+    el.src = imageUrl;
+  });
+  if (!img) return null;
+
+  const size = options?.size ?? 512;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+
+  ctx.drawImage(img, 0, 0, size, size);
+  const imgData = ctx.getImageData(0, 0, size, size);
+  const albedo = new Uint8Array(imgData.data);
+  const normalRough = computePackedNormalRoughness(
+    imgData.data,
+    size,
+    options?.normalStrength ?? 3.6,
+    options?.minRough ?? 0.36,
+    options?.maxRough ?? 0.92,
+  );
+  return { albedo, normalRough };
+}
+
+
 

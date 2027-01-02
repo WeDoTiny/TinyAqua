@@ -2,7 +2,7 @@
 export type StorageValue = unknown;
 type MediaRef = { mediaId: string; mimeType: string; name: string };
 type Media = MediaRef & { base64: string };
-type DropOptions = { element: { current: HTMLElement | null }; id: string; filter: 'image'; onHoverChange: (hover: boolean) => void; onDrop: (media: MediaRef) => void };
+type DropOptions = { element: { current: HTMLElement | null }; id: string; filter: 'image'; onHoverChange: (hover: boolean) => void; onDrop: (media: MediaRef) => void; onError?: (message: string) => void };
 type UploadInput = { base64: string; mimeType: string; name: string; isHidden?: boolean };
 const STORAGE_PREFIX = 'wedotiny:tinyaqua:';
 const DB = 'wedotiny-tinyaqua-media-v1';
@@ -75,7 +75,7 @@ function registerDropTarget(options:DropOptions) {
   if (!el) return () => {};
   const over=(e:DragEvent)=>{if(e.dataTransfer?.types.includes('Files')){e.preventDefault();options.onHoverChange(true);}};
   const leave=()=>options.onHoverChange(false);
-  const drop=(e:DragEvent)=>{e.preventDefault();leave();const file=e.dataTransfer?.files[0];if(file)void importFile(file).then(options.onDrop).catch(err=>window.alert(err instanceof Error?err.message:String(err)));};
+  const drop=(e:DragEvent)=>{e.preventDefault();leave();const file=e.dataTransfer?.files[0];if(file)void importFile(file).then(options.onDrop).catch(err=>{const msg=err instanceof Error?err.message:String(err);if(options.onError)options.onError(msg);else console.warn(msg);});};
   el.addEventListener('dragover',over);el.addEventListener('dragleave',leave);el.addEventListener('drop',drop);
   return ()=>{el.removeEventListener('dragover',over);el.removeEventListener('dragleave',leave);el.removeEventListener('drop',drop);};
 }

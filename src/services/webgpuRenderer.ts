@@ -15,6 +15,12 @@ import {
   WaterEngine,
   isParticleSolver,
 } from './waterEngine';
+import {
+  PHOTOREALISTIC_PBR_MAP,
+  type PbrMaterialKey,
+} from './photorealisticPbrCatalog';
+import { loadPbrLayerPixels } from './proceduralTextures';
+import { computeMolecularDensityState } from './molecularDensity';
 import type {
   GpuRuntimeDiagnostics,
   GraphicsSettings,
@@ -29,10 +35,22 @@ type WgpuDevice = any;
 type WgpuContext = any;
 type WgpuBuffer = any;
 type WgpuTexture = any;
+type WgpuSampler = any;
 type WgpuPipeline = any;
 type WgpuBindGroup = any;
 type WgpuQuerySet = any;
 /* eslint-enable @typescript-eslint/no-explicit-any */
+
+const PBR_TEX_SIZE = 512;
+const PBR_LAYER_KEYS: PbrMaterialKey[] = ['concrete', 'rock', 'asphalt', 'steel', 'wood', 'ice'];
+const PBR_FALLBACK_LAYER_DATA: Array<{ rgb: [number, number, number]; rough: number }> = [
+  { rgb: [132, 138, 144], rough: 196 }, // 0: concrete
+  { rgb: [104, 98, 88], rough: 204 },   // 1: rock
+  { rgb: [68, 72, 78], rough: 214 },    // 2: asphalt
+  { rgb: [118, 128, 140], rough: 96 },  // 3: steel
+  { rgb: [148, 114, 78], rough: 184 },  // 4: wood
+  { rgb: [198, 228, 242], rough: 48 },  // 5: ice
+];
 
 export type WebGPUProbeResult = {
   available: boolean;
@@ -49,7 +67,7 @@ export type WebGPUProbeResult = {
 
 const SUN_DIR = new THREE.Vector3(12, 8.2, 9.5).normalize();
 const SHADOW_MAP_SIZE = 2048;
-const UNIFORM_FLOATS = 16 * 4 + 4 * 7; // 4 mat4 + 7 vec4 = 92 floats -> pad to 96 floats (384 bytes)
+const UNIFORM_FLOATS = 16 * 4 + 4 * 8; // 4 mat4 + 8 vec4 = 96 floats (384 bytes)
 const UNIFORM_BYTES = 96 * 4;
 
 // Halton (2,3) 8-point subpixel jitter for TAA
@@ -71,6 +89,8 @@ const RENDER_MODE_TO_INT: Record<RenderMode, number> = {
   velocity: 3,
   erosion: 4,
   wireframe: 5,
+  froude: 6,
+  molecular: 7,
 };
 
 export async function probeWebGPUCapabilities(): Promise<WebGPUProbeResult> {
@@ -294,9 +314,14 @@ export class TinyAquaWebGPURenderer {
   private sphereIdxBuf: WgpuBuffer;
   private sphereIdxCount: number;
   private boxInstBuf: WgpuBuffer;
-  private boxInstCpu = new Float32Array(512 * 12);
+  private boxInstCpu = new Float32Array(512 * 16);
   private sphereInstBuf: WgpuBuffer;
-  private sphereInstCpu = new Float32Array(2048 * 12);
+  private sphereInstCpu = new Float32Array(2048 * 16);
+
+  // Photorealistic 6-layer PBR texture arrays (concrete, rock, asphalt, steel, wood, ice)
+  private pbrAlbedoTex: WgpuTexture;
+  private pbrNormalRoughTex: WgpuTexture;
+  private pbrSampler: WgpuSampler;
 
   // Instanced visual spray/steam billboards
   private quadVertBuf: WgpuBuffer;
@@ -401,6 +426,30 @@ export class TinyAquaWebGPURenderer {
       usage: 0x10 | 0x04, // RENDER_ATTACHMENT | TEXTURE_BINDING
     });
 
+    // 2b. Photorealistic PBR 2D Texture Arrays (6 seamless layers, upgraded asynchronously)
+    this.pbrAlbedoTex = device.createTexture({
+      label: 'PbrAlbedoArray',
+      size: [PBR_TEX_SIZE, PBR_TEX_SIZE, PBR_LAYER_KEYS.length],
+      dimension: '2d',
+      format: 'rgba8unorm',
+      usage: 0x04 | 0x02, // TEXTURE_BINDING | COPY_DST
+    });
+    this.pbrNormalRoughTex = device.createTexture({
+      label: 'PbrNormalRoughArray',
+      size: [PBR_TEX_SIZE, PBR_TEX_SIZE, PBR_LAYER_KEYS.length],
+      dimension: '2d',
+      format: 'rgba8unorm',
+      usage: 0x04 | 0x02, // TEXTURE_BINDING | COPY_DST
+    });
+    this.pbrSampler = device.createSampler({
+      label: 'PbrRepeatSampler',
+      addressModeU: 'repeat',
+      addressModeV: 'repeat',
+      magFilter: 'linear',
+      minFilter: 'linear',
+    });
+    this.initializePbrFallbacks();
+
     // 3. Static unit box, sphere, and billboard quad buffers
     const box = createUnitBoxGeometry();
     this.boxIdxCount = box.indices.length;
@@ -468,6 +517,77 @@ export class TinyAquaWebGPURenderer {
     return buf;
   }
 
+  private initializePbrFallbacks(): void {
+    const pixelCount = PBR_TEX_SIZE * PBR_TEX_SIZE;
+    const albBuf = new Uint8Array(pixelCount * 4);
+    const nrBuf = new Uint8Array(pixelCount * 4);
+    const bytesPerRow = PBR_TEX_SIZE * 4;
+
+    for (let layer = 0; layer < PBR_LAYER_KEYS.length; layer++) {
+      const fb = PBR_FALLBACK_LAYER_DATA[layer];
+      const [r, g, b] = fb.rgb;
+      const roughByte = fb.rough;
+      for (let i = 0; i < pixelCount; i++) {
+        const p = i << 2;
+        albBuf[p] = r;
+        albBuf[p + 1] = g;
+        albBuf[p + 2] = b;
+        albBuf[p + 3] = 255;
+        nrBuf[p] = 128;
+        nrBuf[p + 1] = 128;
+        nrBuf[p + 2] = 255;
+        nrBuf[p + 3] = roughByte;
+      }
+      this.device.queue.writeTexture(
+        { texture: this.pbrAlbedoTex, origin: { x: 0, y: 0, z: layer } },
+        albBuf,
+        { bytesPerRow, rowsPerImage: PBR_TEX_SIZE },
+        [PBR_TEX_SIZE, PBR_TEX_SIZE, 1],
+      );
+      this.device.queue.writeTexture(
+        { texture: this.pbrNormalRoughTex, origin: { x: 0, y: 0, z: layer } },
+        nrBuf,
+        { bytesPerRow, rowsPerImage: PBR_TEX_SIZE },
+        [PBR_TEX_SIZE, PBR_TEX_SIZE, 1],
+      );
+    }
+  }
+
+  private async loadPhotorealisticPbrLayers(): Promise<void> {
+    const bytesPerRow = PBR_TEX_SIZE * 4;
+    for (let layer = 0; layer < PBR_LAYER_KEYS.length; layer++) {
+      if (this.disposed) return;
+      const key = PBR_LAYER_KEYS[layer];
+      const spec = PHOTOREALISTIC_PBR_MAP[key];
+      const pixels = await loadPbrLayerPixels(spec.imageUrl, {
+        size: PBR_TEX_SIZE,
+        normalStrength: spec.normalStrength,
+        minRough: spec.minRough,
+        maxRough: spec.maxRough,
+      });
+      if (!pixels || this.disposed) continue;
+      this.device.queue.writeTexture(
+        { texture: this.pbrAlbedoTex, origin: { x: 0, y: 0, z: layer } },
+        pixels.albedo,
+        { bytesPerRow, rowsPerImage: PBR_TEX_SIZE },
+        [PBR_TEX_SIZE, PBR_TEX_SIZE, 1],
+      );
+      this.device.queue.writeTexture(
+        { texture: this.pbrNormalRoughTex, origin: { x: 0, y: 0, z: layer } },
+        pixels.normalRough,
+        { bytesPerRow, rowsPerImage: PBR_TEX_SIZE },
+        [PBR_TEX_SIZE, PBR_TEX_SIZE, 1],
+      );
+      await new Promise<void>((resolve) => {
+        if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+          window.requestAnimationFrame(() => resolve());
+        } else {
+          setTimeout(resolve, 0);
+        }
+      });
+    }
+  }
+
   public isFrameVerified(): boolean {
     return this.hasSubmittedVerifiedFrame && !this.runtimeErrorLatched && !this.disposed;
   }
@@ -528,6 +648,7 @@ export class TinyAquaWebGPURenderer {
     try {
       await renderer.initPipelines();
       renderer.resize(Math.max(1, canvas.width || 800), Math.max(1, canvas.height || 600));
+      void renderer.loadPhotorealisticPbrLayers();
     } catch (err) {
       renderer.dispose();
       throw err;
@@ -584,12 +705,13 @@ export class TinyAquaWebGPURenderer {
         ],
       },
       {
-        arrayStride: 12 * 4,
+        arrayStride: 16 * 4,
         stepMode: 'instance',
         attributes: [
           { shaderLocation: 2, offset: 0, format: 'float32x4' },
           { shaderLocation: 3, offset: 16, format: 'float32x4' },
           { shaderLocation: 4, offset: 32, format: 'float32x4' },
+          { shaderLocation: 5, offset: 48, format: 'float32x4' },
         ],
       },
     ];
@@ -627,7 +749,7 @@ export class TinyAquaWebGPURenderer {
             ],
           },
           {
-            arrayStride: 12 * 4,
+            arrayStride: 16 * 4,
             stepMode: 'instance',
             attributes: [
               { shaderLocation: 2, offset: 0, format: 'float32x4' },
@@ -799,6 +921,9 @@ export class TinyAquaWebGPURenderer {
       entries: [
         { binding: 0, resource: { buffer: this.uniformBuffer } },
         { binding: 1, resource: this.shadowTex.createView() },
+        { binding: 2, resource: this.pbrAlbedoTex.createView({ dimension: '2d-array' }) },
+        { binding: 3, resource: this.pbrNormalRoughTex.createView({ dimension: '2d-array' }) },
+        { binding: 4, resource: this.pbrSampler },
       ],
     });
 
@@ -976,6 +1101,9 @@ export class TinyAquaWebGPURenderer {
         { binding: 1, resource: this.simField0Tex.createView() },
         { binding: 2, resource: this.simField1Tex.createView() },
         { binding: 3, resource: this.shadowTex.createView() },
+        { binding: 4, resource: this.pbrAlbedoTex.createView({ dimension: '2d-array' }) },
+        { binding: 5, resource: this.pbrNormalRoughTex.createView({ dimension: '2d-array' }) },
+        { binding: 6, resource: this.pbrSampler },
       ],
     });
     this.waterBG = this.device.createBindGroup({
@@ -1003,6 +1131,8 @@ export class TinyAquaWebGPURenderer {
 
     const terrain = engine.terrain;
     const water = engine.water;
+    const obstacle = engine.obstacle;
+    const obstacleTop = engine.obstacleTop;
     const velX = engine.velX;
     const velZ = engine.velZ;
     const vort = engine.vorticity;
@@ -1014,9 +1144,44 @@ export class TinyAquaWebGPURenderer {
     for (let i = 0; i < n * n; i++) {
       const b = terrain[i];
       const h = water[i];
+      const isObs = obstacle[i] !== 0;
+      const effBed = isObs && obstacleTop[i] > b ? obstacleTop[i] : b;
+      const isWet = h > 0.006 || ice[i] > 0.01;
+      const overtopBlend = isObs && isWet ? Math.max(0, Math.min(1, (h - 0.008) / 0.045)) : 0;
+
+      let waterY = b - 0.06;
+      let tuckedWallDepth = 0;
+      if (isWet) {
+        waterY = effBed + h + (isObs ? 0.036 : 0);
+      } else if (isObs) {
+        const gx = i % n;
+        const gz = (i - gx) / n;
+        let nbMaxY = -Infinity;
+        let nbMaxDepth = 0;
+        const tryNb = (nIdx: number) => {
+          const nh = water[nIdx];
+          if (nh > 0.006 || ice[nIdx] > 0.01) {
+            const nb = terrain[nIdx];
+            const nObs = obstacle[nIdx] !== 0;
+            const nEff = nObs && obstacleTop[nIdx] > nb ? obstacleTop[nIdx] : nb;
+            const ny = nEff + nh;
+            if (ny > nbMaxY) nbMaxY = ny;
+            if (!nObs && nh > nbMaxDepth) nbMaxDepth = nh;
+          }
+        };
+        if (gx > 0) tryNb(i - 1);
+        if (gx < n - 1) tryNb(i + 1);
+        if (gz > 0) tryNb(i - n);
+        if (gz < n - 1) tryNb(i + n);
+        if (nbMaxY > -Infinity) {
+          waterY = Math.min(effBed - 0.05, nbMaxY);
+          if (nbMaxY < effBed - 0.04) tuckedWallDepth = nbMaxDepth;
+        }
+      }
+
       const o4 = i * 4;
-      f0[o4] = b;
-      f0[o4 + 1] = h;
+      f0[o4] = effBed;
+      f0[o4 + 1] = isWet ? h + overtopBlend * 0.68 : tuckedWallDepth;
       f0[o4 + 2] = velX[i];
       f0[o4 + 3] = velZ[i];
 
@@ -1027,7 +1192,84 @@ export class TinyAquaWebGPURenderer {
 
       const o8 = i * 8;
       tv[o8 + 1] = b;
-      wv[o8 + 1] = b + h;
+      wv[o8 + 1] = waterY;
+    }
+
+    // 1b. Exact box-edge overfall nappe clearance so exterior water triangles clear concrete corners
+    if (engine.obstacleBoxes.length > 0) {
+      const worldSize = engine.dx * (n - 1);
+      const halfW = worldSize * 0.5;
+      const invWorld = (n - 1) / worldSize;
+      for (const box of engine.obstacleBoxes) {
+        if (box.blocksFlow === false) continue;
+        const minX = box.x - box.width * 0.5;
+        const maxX = box.x + box.width * 0.5;
+        const minZ = box.z - box.depth * 0.5;
+        const maxZ = box.z + box.depth * 0.5;
+        const crestY = (box.yBase !== undefined ? box.yBase : -0.1) + box.height;
+        const clearanceY = crestY + 0.032;
+
+        const gx0 = Math.max(0, Math.floor((minX + halfW) * invWorld) - 1);
+        const gx1 = Math.min(n - 1, Math.ceil((maxX + halfW) * invWorld) + 1);
+        const gz0 = Math.max(0, Math.floor((minZ + halfW) * invWorld) - 1);
+        const gz1 = Math.min(n - 1, Math.ceil((maxZ + halfW) * invWorld) + 1);
+
+        for (let gz = gz0; gz <= gz1; gz++) {
+          const wz = (gz / (n - 1) - 0.5) * worldSize;
+          for (let gx = gx0; gx <= gx1; gx++) {
+            const idx = gz * n + gx;
+            if (obstacle[idx] !== 0) continue;
+            const wx = (gx / (n - 1) - 0.5) * worldSize;
+
+            let liftedY = wv[idx * 8 + 1];
+            let wasLifted = false;
+            for (let dz = -1; dz <= 1; dz++) {
+              const nz = gz + dz;
+              if (nz < 0 || nz >= n) continue;
+              const nWz = (nz / (n - 1) - 0.5) * worldSize;
+              if (nWz < minZ - 1e-4 || nWz > maxZ + 1e-4) continue;
+              for (let dx = -1; dx <= 1; dx++) {
+                if (dx === 0 && dz === 0) continue;
+                const nx = gx + dx;
+                if (nx < 0 || nx >= n) continue;
+                const nIdx = nz * n + nx;
+                if (obstacle[nIdx] === 0) continue;
+                if (water[nIdx] <= 0.006 && ice[nIdx] <= 0.01) continue;
+                const nWx = (nx / (n - 1) - 0.5) * worldSize;
+                if (nWx < minX - 1e-4 || nWx > maxX + 1e-4) continue;
+
+                const yIn = wv[nIdx * 8 + 1];
+                if (yIn < crestY + 0.02) continue;
+
+                let tEdge = 1.0;
+                const dxSeg = wx - nWx;
+                const dzSeg = wz - nWz;
+                if (dxSeg > 1e-6 && wx > maxX) {
+                  tEdge = Math.min(tEdge, (maxX - nWx) / dxSeg);
+                } else if (dxSeg < -1e-6 && wx < minX) {
+                  tEdge = Math.min(tEdge, (minX - nWx) / dxSeg);
+                }
+                if (dzSeg > 1e-6 && wz > maxZ) {
+                  tEdge = Math.min(tEdge, (maxZ - nWz) / dzSeg);
+                } else if (dzSeg < -1e-6 && wz < minZ) {
+                  tEdge = Math.min(tEdge, (minZ - nWz) / dzSeg);
+                }
+
+                const tClamped = Math.max(0.08, Math.min(0.98, tEdge));
+                const reqY = Math.min(yIn, (clearanceY - yIn * (1 - tClamped)) / tClamped);
+                if (reqY > liftedY) {
+                  liftedY = reqY;
+                  wasLifted = true;
+                }
+              }
+            }
+            if (wasLifted) {
+              wv[idx * 8 + 1] = liftedY;
+              f0[idx * 4 + 1] = Math.max(f0[idx * 4 + 1], 0.58);
+            }
+          }
+        }
+      }
     }
 
     // 2. Fast analytical finite-difference vertex normals
@@ -1050,11 +1292,11 @@ export class TinyAquaWebGPURenderer {
         tv[o8 + 4] = twoDx * tinv;
         tv[o8 + 5] = tnz * tinv;
 
-        // Water surface normal
-        const eL = terrain[row + xL] + water[row + xL];
-        const eR = terrain[row + xR] + water[row + xR];
-        const eU = terrain[rowU + x] + water[rowU + x];
-        const eD = terrain[rowD + x] + water[rowD + x];
+        // Water surface normal from final smoothed/lifted mesh heights
+        const eL = wv[(row + xL) * 8 + 1];
+        const eR = wv[(row + xR) * 8 + 1];
+        const eU = wv[(rowU + x) * 8 + 1];
+        const eD = wv[(rowD + x) * 8 + 1];
         const wnx = eL - eR;
         const wnz = eU - eD;
         const winv = 1 / Math.sqrt(wnx * wnx + twoDx * twoDx + wnz * wnz);
@@ -1101,9 +1343,12 @@ export class TinyAquaWebGPURenderer {
       rough: number,
       metal: number,
       emissive = 0,
+      matLayer = -1,
+      uvScale = 0.42,
+      normalStrength = 0.9,
     ) => {
       if (boxCount >= 512) return;
-      const o = boxCount * 12;
+      const o = boxCount * 16;
       bArr[o] = x;
       bArr[o + 1] = y;
       bArr[o + 2] = z;
@@ -1116,34 +1361,52 @@ export class TinyAquaWebGPURenderer {
       bArr[o + 9] = g;
       bArr[o + 10] = b;
       bArr[o + 11] = emissive;
+      bArr[o + 12] = matLayer;
+      bArr[o + 13] = uvScale;
+      bArr[o + 14] = normalStrength;
+      bArr[o + 15] = 0;
       boxCount++;
     };
 
-    // Flume perimeter base walls (natural concrete laboratory frame)
+    // Flume perimeter base plinth (brushed steel) & retaining walls (photorealistic hydraulic concrete)
     const wallH = 1.6;
     const half = WORLD_SIZE * 0.5;
-    pushBox(0, -0.35, 0, WORLD_SIZE + 0.4, 0.5, WORLD_SIZE + 0.4, 0.24, 0.27, 0.30, 0.85, 0.05);
-    pushBox(-half - 0.12, wallH * 0.35, 0, 0.22, wallH, WORLD_SIZE + 0.44, 0.32, 0.35, 0.39, 0.78, 0.06);
-    pushBox(half + 0.12, wallH * 0.35, 0, 0.22, wallH, WORLD_SIZE + 0.44, 0.32, 0.35, 0.39, 0.78, 0.06);
-    pushBox(0, wallH * 0.35, -half - 0.12, WORLD_SIZE + 0.44, wallH, 0.22, 0.32, 0.35, 0.39, 0.78, 0.06);
+    pushBox(0, -0.35, 0, WORLD_SIZE + 0.4, 0.5, WORLD_SIZE + 0.4, 0.62, 0.67, 0.73, 0.42, 0.52, 0, 3, 0.28, 0.65);
+    pushBox(-half - 0.12, wallH * 0.35, 0, 0.22, wallH, WORLD_SIZE + 0.44, 0.88, 0.90, 0.92, 0.74, 0.04, 0, 0, 0.36, 0.85);
+    pushBox(half + 0.12, wallH * 0.35, 0, 0.22, wallH, WORLD_SIZE + 0.44, 0.88, 0.90, 0.92, 0.74, 0.04, 0, 0, 0.36, 0.85);
+    pushBox(0, wallH * 0.35, -half - 0.12, WORLD_SIZE + 0.44, wallH, 0.22, 0.88, 0.90, 0.92, 0.74, 0.04, 0, 0, 0.36, 0.85);
 
-    // Obstacles from simulation engine
+    // Obstacles from simulation engine mapped directly to photorealistic PBR layers
     for (const ob of engine.obstacleBoxes) {
       if (ob.destroyed) continue;
-      const cy = (ob.yBase ?? 0) + ob.height * 0.5;
-      pushBox(ob.x, cy, ob.z, ob.width, ob.height, ob.depth, 0.42, 0.43, 0.44, 0.76, 0.05);
+      const cy = (ob.yBase ?? -0.1) + ob.height * 0.5;
+      if (ob.kind === 'bridge_deck') {
+        // Layer 2: Basalt Asphalt road deck
+        pushBox(ob.x, cy, ob.z, ob.width, ob.height, ob.depth, 0.95, 0.96, 0.98, 0.78, 0.04, 0, 2, 0.48, 0.92);
+      } else if (ob.kind === 'steel_gate') {
+        // Layer 3: Brushed Titanium Steel sluice gate
+        pushBox(ob.x, cy, ob.z, ob.width, ob.height, ob.depth, 0.84, 0.89, 0.95, 0.32, 0.82, 0, 3, 0.55, 0.75);
+      } else if (ob.kind === 'railing') {
+        // Layer 3: Brushed Steel bridge railing
+        pushBox(ob.x, cy, ob.z, ob.width, ob.height, ob.depth, 0.92, 0.95, 0.98, 0.28, 0.86, 0, 3, 0.75, 0.65);
+      } else {
+        // Layer 0: Hydraulic Concrete (dams, piers, breakwaters, weirs, baffles)
+        pushBox(ob.x, cy, ob.z, ob.width, ob.height, ob.depth, 0.96, 0.96, 0.95, 0.72, 0.03, 0, 0, 0.42, 0.95);
+      }
     }
 
     // Floating bodies
     if (config.buoyancyEnabled) {
       for (const body of engine.bodies) {
         if (body.id === 'buoy') {
-          pushBox(body.x, body.y, body.z, body.size * 0.85, body.size * 0.75, body.size * 0.85, 0.78, 0.24, 0.12, 0.38, 0.45);
-          pushBox(body.x, body.y + body.size * 0.65, body.z, 0.08, body.size * 0.55, 0.08, 0.75, 0.80, 0.85, 0.30, 0.85);
+          pushBox(body.x, body.y, body.z, body.size * 0.85, body.size * 0.75, body.size * 0.85, 0.78, 0.24, 0.12, 0.38, 0.45, 0, -1);
+          pushBox(body.x, body.y + body.size * 0.65, body.z, 0.08, body.size * 0.55, 0.08, 0.85, 0.90, 0.94, 0.28, 0.85, 0, 3, 1.2, 0.6);
         } else if (body.id === 'ice') {
-          pushBox(body.x, body.y, body.z, body.size, body.size * 0.8, body.size, 0.76, 0.88, 0.96, 0.18, 0.04);
+          // Layer 5: Glacial Ice block
+          pushBox(body.x, body.y, body.z, body.size, body.size * 0.8, body.size, 0.95, 0.99, 1.0, 0.16, 0.04, 0, 5, 0.95, 0.85);
         } else {
-          pushBox(body.x, body.y, body.z, body.size, body.size, body.size, 0.56, 0.42, 0.28, 0.78, 0.03);
+          // Layer 4: Weathered Coastal Oak wooden crate
+          pushBox(body.x, body.y, body.z, body.size, body.size, body.size, 0.98, 0.94, 0.90, 0.68, 0.02, 0, 4, 0.95, 0.92);
         }
       }
     }
@@ -1151,16 +1414,16 @@ export class TinyAquaWebGPURenderer {
     // 3D Sensor Probe beacon
     if (probePos) {
       const idx = engine.worldToIndex(probePos.x, probePos.z);
-      const py = engine.terrain[idx] + engine.water[idx];
-      pushBox(probePos.x, py + 0.65, probePos.z, 0.05, 1.3, 0.05, 0.82, 0.86, 0.90, 0.25, 0.85);
-      pushBox(probePos.x, py + 1.35, probePos.z, 0.18, 0.18, 0.18, 0.14, 0.82, 0.92, 0.2, 0.1, 1.4);
+      const py = engine.getEffectiveBed(idx) + engine.water[idx];
+      pushBox(probePos.x, py + 0.65, probePos.z, 0.05, 1.3, 0.05, 0.86, 0.90, 0.94, 0.25, 0.85, 0, 3, 1.4, 0.55);
+      pushBox(probePos.x, py + 1.35, probePos.z, 0.18, 0.18, 0.18, 0.14, 0.82, 0.92, 0.2, 0.1, 1.4, -1);
     }
 
     if (boxCount > 0) {
-      this.device.queue.writeBuffer(this.boxInstBuf, 0, bArr.buffer, 0, boxCount * 12 * 4);
+      this.device.queue.writeBuffer(this.boxInstBuf, 0, bArr.buffer, 0, boxCount * 16 * 4);
     }
 
-    // 3D Particle solver spheres (GPU instanced)
+    // 3D Particle solver spheres (GPU instanced, untextured)
     let sphereCount = 0;
     const sArr = this.sphereInstCpu;
     if (isParticleSolver(config.solverMode)) {
@@ -1175,7 +1438,7 @@ export class TinyAquaWebGPURenderer {
         if (!Number.isFinite(px) || !Number.isFinite(py) || !Number.isFinite(pz)) continue;
         const spd = Math.hypot(ps.vel[i3], ps.vel[i3 + 1], ps.vel[i3 + 2]);
         const foam = Math.min(1, spd * 0.22);
-        const o = sphereCount * 12;
+        const o = sphereCount * 16;
         sArr[o] = px;
         sArr[o + 1] = py;
         sArr[o + 2] = pz;
@@ -1199,10 +1462,14 @@ export class TinyAquaWebGPURenderer {
           sArr[o + 10] = 0.48 + foam * 0.44;
         }
         sArr[o + 11] = 0;
+        sArr[o + 12] = -1;
+        sArr[o + 13] = 1;
+        sArr[o + 14] = 0;
+        sArr[o + 15] = 0;
         sphereCount++;
       }
       if (sphereCount > 0) {
-        this.device.queue.writeBuffer(this.sphereInstBuf, 0, sArr.buffer, 0, sphereCount * 12 * 4);
+        this.device.queue.writeBuffer(this.sphereInstBuf, 0, sArr.buffer, 0, sphereCount * 16 * 4);
       }
     }
 
@@ -1329,6 +1596,15 @@ export class TinyAquaWebGPURenderer {
     u[89] = jy;
     u[90] = this.smoothedExposure;
     u[91] = camMoved || this.frameIndex === 0 ? 1 : 0;
+    // molOptics (Lorentz-Lorenz IOR, Fresnel F0, Beer-Lambert density scale, capillary tension scale)
+    const molOptics = computeMolecularDensityState({
+      waterDensityKgM3: config.waterDensity,
+      temperatureC: config.temperatureC,
+    });
+    u[92] = molOptics.refractiveIndexN;
+    u[93] = molOptics.fresnelF0;
+    u[94] = molOptics.opticalAbsorptionScale;
+    u[95] = molOptics.capillaryTensionScale;
 
     this.device.queue.writeBuffer(this.uniformBuffer, 0, u.buffer, 0, UNIFORM_BYTES);
 
@@ -1679,6 +1955,8 @@ export class TinyAquaWebGPURenderer {
     }
     this.uniformBuffer?.destroy();
     this.shadowTex?.destroy();
+    this.pbrAlbedoTex?.destroy();
+    this.pbrNormalRoughTex?.destroy();
     this.sceneColorTex?.destroy();
     this.sceneNormalTex?.destroy();
     this.sceneDepthTex?.destroy();

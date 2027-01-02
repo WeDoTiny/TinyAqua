@@ -2,11 +2,13 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
   Anchor,
+  Atom,
   BarChart3,
   BookOpen,
   Box,
   Camera,
   Check,
+  ChevronDown,
   CloudRain,
   Code2,
   Compass,
@@ -21,9 +23,13 @@ import {
   Hammer,
   Info,
   Layers,
+  Maximize2,
+  Minimize2,
   Minus,
   Mountain,
   Move,
+  PanelRightClose,
+  PanelRightOpen,
   Pause,
   Play,
   Plus,
@@ -34,11 +40,15 @@ import {
   Sliders,
   Snowflake,
   Square,
+  Sun,
   Table,
   Target,
   Thermometer,
   Trash2,
+  Upload,
   Video,
+  Volume2,
+  VolumeX,
   Wind,
   Zap,
 } from 'lucide-react';
@@ -65,7 +75,6 @@ import {
   exportJsonReport,
   exportMarkdownSummary,
   exportProbeCsv,
-  exportSolverAlgorithmCode,
   saveCanvasToGallery,
 } from './services/exportService';
 import {
@@ -73,7 +82,16 @@ import {
   type AiScenarioSpec,
 } from './services/localAiService';
 import { buildPbrSetFromImageUrl } from './services/proceduralTextures';
-import { WaterEngine, isParticleSolver } from './services/waterEngine';
+import { WORLD_SIZE, WaterEngine, isParticleSolver } from './services/waterEngine';
+import { SKY_PRESET_LIST, type SkyPresetId } from './services/skyAtmosphere';
+import { WaterAudioEngine } from './services/waterAudioEngine';
+import {
+  TOPOGRAPHIC_TEMPLATES,
+  decodeImageFileToHeightmap,
+  generateTopographicTemplate,
+  type TerrainExportSnapshot,
+  type TopographicTemplateId,
+} from './services/heightmapCodec';
 import {
   runScientificValidationSuite,
   VALIDATION_SUITE_TEST_COUNT,
@@ -81,13 +99,29 @@ import {
 import { runEmpiricalScalingProfiler } from './services/voxelScaleLab';
 import { runFullFeschResearchSuite } from './services/feschResearchLab';
 import { DEFAULT_WATER_SYSTEM_PARAMS } from './services/waterSystemsModel';
-import type { AiPhotoTexturePack } from './components/WaterViewport3D';
+import {
+  computeMolecularDensityState,
+  massDensityToNumberDensityNm3,
+  numberDensityToMassDensityKgM3,
+} from './services/molecularDensity';
+import type {
+  AiPhotoTexturePack,
+  CameraPresetId,
+} from './components/WaterViewport3D';
 import { ViewportRouter } from './components/ViewportRouter';
 import { LocalAiPanel, type HandCursorState } from './components/LocalAiPanel';
 import { TelemetryCharts } from './components/TelemetryCharts';
 import { DocumentationPanel } from './components/DocumentationPanel';
 import { WaterSystemsPanel } from './components/WaterSystemsPanel';
+import { MolecularDensityInspector } from './components/MolecularDensityInspector';
 import { IntroModal } from './components/IntroModal';
+import { GameEngineExportModal } from './components/GameEngineExportModal';
+import { CrossSectionDrawer } from './components/CrossSectionDrawer';
+import { HydroWitnessPanel } from './components/HydroWitnessPanel';
+import {
+  LiquidRippleOverlay,
+  useLiquidRipples,
+} from './components/LiquidSurface';
 import type {
   BenchmarkResult,
   CustomScenario,
@@ -151,12 +185,14 @@ function SliderField({
   unit?: string;
   onChange: (v: number) => void;
 }) {
+  const pct =
+    max > min ? Math.max(0, Math.min(100, ((value - min) / (max - min)) * 100)) : 50;
   return (
     <div className="space-y-1">
-      <div className="flex items-center justify-between text-xs">
-        <span className="text-slate-300">{label}</span>
+      <div className="flex items-center justify-between text-[11px]">
+        <span className="text-sky-50/85">{label}</span>
         <span
-          className="text-cyan-300 tabular-nums font-medium"
+          className="text-cyan-200 tabular-nums font-medium"
           style={{ fontFamily: "'JetBrains Mono', monospace" }}
         >
           {step < 0.01
@@ -176,13 +212,62 @@ function SliderField({
         step={step}
         value={value}
         onChange={(e) => onChange(parseFloat(e.target.value))}
-        className="w-full h-2 rounded-lg appearance-none cursor-pointer bg-slate-800 accent-cyan-400"
+        style={{ ['--pct' as string]: `${pct.toFixed(1)}%` }}
+        className="liquid-slider w-full"
       />
     </div>
   );
 }
 
 const COMPARATIVE_SOLVERS: SolverMode[] = ['swe', 'sph', 'pbf', 'flip', 'apic', 'mpm'];
+
+function useHydratedPbrTexture(
+  mediaId: string | null,
+  options: { normalStrength: number; minRough: number; maxRough: number },
+): AiPhotoTexturePack['terrain'] {
+  const [textureSet, setTextureSet] = useState<AiPhotoTexturePack['terrain']>(null);
+  const { normalStrength, minRough, maxRough } = options;
+
+  useEffect(() => {
+    let cancelled = false;
+    let built: AiPhotoTexturePack['terrain'] = null;
+    if (!mediaId) {
+      setTextureSet((prev) => {
+        prev?.dispose();
+        return null;
+      });
+      return;
+    }
+    (async () => {
+      try {
+        const res = await Flow.media.getBase64({ mediaId });
+        const url = `data:${res.mimeType};base64,${res.base64}`;
+        const set = await buildPbrSetFromImageUrl(url, {
+          normalStrength,
+          minRough,
+          maxRough,
+        });
+        if (cancelled) {
+          set.dispose();
+          return;
+        }
+        built = set;
+        setTextureSet((prev) => {
+          prev?.dispose();
+          return set;
+        });
+      } catch {
+        // Keep procedural fallback if media hydration fails
+      }
+    })();
+    return () => {
+      cancelled = true;
+      if (built) built.dispose();
+    };
+  }, [mediaId, normalStrength, minRough, maxRough]);
+
+  return textureSet;
+}
 
 export function App() {
   const [appState, setAppState, hydrated] = useFlowState<PersistedAppState>(
@@ -204,133 +289,26 @@ export function App() {
   } = appState;
   const hardware = useMemo(() => detectHardwareCapabilities(), []);
 
-  const [aiTextures, setAiTextures] = useState<AiPhotoTexturePack>({
-    terrain: null,
-    concrete: null,
-    asphalt: null,
+  // Hydrate persisted PBR photo textures into 3-map PBR sets with automatic GPU disposal
+  const terrainTex = useHydratedPbrTexture(localAi.aiTerrainTex?.mediaId ?? null, {
+    normalStrength: 4.2,
+    minRough: 0.45,
+    maxRough: 0.94,
   });
-
-  // In the standalone edition ML resources are loaded only by an explicit feature action.
-
-  // Hydrate persisted AI photo textures (terrain, concrete, asphalt) into 3-map PBR sets
-  // and strictly dispose replaced GPU textures to keep VRAM leak-free.
-  const terrainTexId = localAi.aiTerrainTex?.mediaId ?? null;
-  const concreteTexId = localAi.aiConcreteTex?.mediaId ?? null;
-  const asphaltTexId = localAi.aiAsphaltTex?.mediaId ?? null;
-
-  useEffect(() => {
-    let cancelled = false;
-    let built: AiPhotoTexturePack['terrain'] = null;
-    if (!terrainTexId) {
-      setAiTextures((prev) => {
-        prev.terrain?.dispose();
-        return prev.terrain ? { ...prev, terrain: null } : prev;
-      });
-      return;
-    }
-    (async () => {
-      try {
-        const res = await Flow.media.getBase64({ mediaId: terrainTexId });
-        const url = `data:${res.mimeType};base64,${res.base64}`;
-        const set = await buildPbrSetFromImageUrl(url, {
-          normalStrength: 4.2,
-          minRough: 0.45,
-          maxRough: 0.94,
-        });
-        if (cancelled) {
-          set.dispose();
-          return;
-        }
-        built = set;
-        setAiTextures((prev) => {
-          prev.terrain?.dispose();
-          return { ...prev, terrain: set };
-        });
-      } catch {
-        // Keep procedural fallback if media hydration fails
-      }
-    })();
-    return () => {
-      cancelled = true;
-      if (built) built.dispose();
-    };
-  }, [terrainTexId]);
-
-  useEffect(() => {
-    let cancelled = false;
-    let built: AiPhotoTexturePack['concrete'] = null;
-    if (!concreteTexId) {
-      setAiTextures((prev) => {
-        prev.concrete?.dispose();
-        return prev.concrete ? { ...prev, concrete: null } : prev;
-      });
-      return;
-    }
-    (async () => {
-      try {
-        const res = await Flow.media.getBase64({ mediaId: concreteTexId });
-        const url = `data:${res.mimeType};base64,${res.base64}`;
-        const set = await buildPbrSetFromImageUrl(url, {
-          normalStrength: 3.4,
-          minRough: 0.52,
-          maxRough: 0.95,
-        });
-        if (cancelled) {
-          set.dispose();
-          return;
-        }
-        built = set;
-        setAiTextures((prev) => {
-          prev.concrete?.dispose();
-          return { ...prev, concrete: set };
-        });
-      } catch {
-        // Keep procedural fallback if media hydration fails
-      }
-    })();
-    return () => {
-      cancelled = true;
-      if (built) built.dispose();
-    };
-  }, [concreteTexId]);
-
-  useEffect(() => {
-    let cancelled = false;
-    let built: AiPhotoTexturePack['asphalt'] = null;
-    if (!asphaltTexId) {
-      setAiTextures((prev) => {
-        prev.asphalt?.dispose();
-        return prev.asphalt ? { ...prev, asphalt: null } : prev;
-      });
-      return;
-    }
-    (async () => {
-      try {
-        const res = await Flow.media.getBase64({ mediaId: asphaltTexId });
-        const url = `data:${res.mimeType};base64,${res.base64}`;
-        const set = await buildPbrSetFromImageUrl(url, {
-          normalStrength: 3.0,
-          minRough: 0.42,
-          maxRough: 0.92,
-        });
-        if (cancelled) {
-          set.dispose();
-          return;
-        }
-        built = set;
-        setAiTextures((prev) => {
-          prev.asphalt?.dispose();
-          return { ...prev, asphalt: set };
-        });
-      } catch {
-        // Keep procedural fallback if media hydration fails
-      }
-    })();
-    return () => {
-      cancelled = true;
-      if (built) built.dispose();
-    };
-  }, [asphaltTexId]);
+  const concreteTex = useHydratedPbrTexture(localAi.aiConcreteTex?.mediaId ?? null, {
+    normalStrength: 3.4,
+    minRough: 0.52,
+    maxRough: 0.95,
+  });
+  const asphaltTex = useHydratedPbrTexture(localAi.aiAsphaltTex?.mediaId ?? null, {
+    normalStrength: 3.0,
+    minRough: 0.42,
+    maxRough: 0.92,
+  });
+  const aiTextures = useMemo<AiPhotoTexturePack>(
+    () => ({ terrain: terrainTex, concrete: concreteTex, asphalt: asphaltTex }),
+    [terrainTex, concreteTex, asphaltTex],
+  );
 
   const [isPlaying, setIsPlaying] = useState(true);
   const [stepSignal, setStepSignal] = useState(0);
@@ -348,6 +326,29 @@ export function App() {
   const [probeData, setProbeData] = useState<ProbeData | null>(null);
   const [probeHistory, setProbeHistory] = useState<ProbeHistoryPoint[]>([]);
   const [showIntro, setShowIntro] = useState(false);
+  const [showEngineExport, setShowEngineExport] = useState(false);
+  const [terrainSnapshotForExport, setTerrainSnapshotForExport] =
+    useState<TerrainExportSnapshot | null>(null);
+  const [skyPreset, setSkyPreset] = useState<SkyPresetId>('noon');
+  const [audioEnabled, setAudioEnabled] = useState(false);
+  const audioEngineRef = useRef<WaterAudioEngine | null>(null);
+  const [isDraggingHeightmap, setIsDraggingHeightmap] = useState(false);
+  const heightmapInputRef = useRef<HTMLInputElement | null>(null);
+  const [showAdvancedEnv, setShowAdvancedEnv] = useState(false);
+  const [showGpuDetails, setShowGpuDetails] = useState(false);
+  const [showCustomScenarios, setShowCustomScenarios] = useState(false);
+  const [showProbeDrawer, setShowProbeDrawer] = useState(false);
+  const [cameraPreset, setCameraPreset] = useState<CameraPresetId>('iso');
+  const [cameraPresetNonce, setCameraPresetNonce] = useState(0);
+  const [showCrossSection, setShowCrossSection] = useState(false);
+  const [cinemaMode, setCinemaMode] = useState(false);
+  const topHudRipples = useLiquidRipples();
+  const dockRipples = useLiquidRipples();
+
+  const handleSelectCameraPreset = useCallback((preset: CameraPresetId) => {
+    setCameraPreset(preset);
+    setCameraPresetNonce((n) => n + 1);
+  }, []);
 
   const [isRecordingVideo, setIsRecordingVideo] = useState(false);
   const [recordingSeconds, setRecordingSeconds] = useState(0);
@@ -367,6 +368,16 @@ export function App() {
 
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
   const [exportMessage, setExportMessage] = useState<string | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const showToast = useCallback((msg: string, durationMs = 2800) => {
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    setExportMessage(msg);
+    toastTimerRef.current = setTimeout(() => {
+      setExportMessage(null);
+      toastTimerRef.current = null;
+    }, durationMs);
+  }, []);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const renderBeforeCaptureRef = useRef<(() => void) | null>(null);
@@ -388,7 +399,10 @@ export function App() {
   });
 
   useEffect(() => {
-    if (hydrated && !hasSeenIntro) {
+    const autostart =
+      typeof window !== 'undefined' &&
+      new URLSearchParams(window.location.search).get('autostart') === '1';
+    if (hydrated && !hasSeenIntro && !autostart) {
       setShowIntro(true);
     }
   }, [hydrated, hasSeenIntro]);
@@ -512,9 +526,8 @@ export function App() {
       customScenarios: [scenario, ...prev.customScenarios].slice(0, 20),
     }));
     setCustomScenarioName('');
-    setExportMessage(`Szenario „${scenario.name}“ gespeichert`);
-    setTimeout(() => setExportMessage(null), 2600);
-  }, [config, customScenarioName, customScenarios.length, setAppState]);
+    showToast(`Szenario „${scenario.name}“ gespeichert`, 2600);
+  }, [config, customScenarioName, customScenarios.length, setAppState, showToast]);
 
   const handleSaveAiScenario = useCallback(
     (spec: AiScenarioSpec, heightmapMedia: PersistedMediaRef | null) => {
@@ -535,14 +548,13 @@ export function App() {
         ...prev,
         customScenarios: [scenario, ...prev.customScenarios].slice(0, 20),
       }));
-      setExportMessage(
+      showToast(
         heightmapMedia
           ? `KI-Preset „${spec.name}“ (inkl. 3D-Terrain) gespeichert`
           : `KI-Preset „${spec.name}“ gespeichert`,
       );
-      setTimeout(() => setExportMessage(null), 2800);
     },
-    [config, localAi, setAppState],
+    [config, localAi, setAppState, showToast],
   );
 
   const handleLoadCustomScenario = useCallback(
@@ -556,7 +568,7 @@ export function App() {
 
       if (scenario.heightmapMedia) {
         try {
-          setExportMessage(`Lade 3D-Terrain für „${scenario.name}“…`);
+          showToast(`Lade 3D-Terrain für „${scenario.name}“…`, 6000);
           const { base64, mimeType } = await Flow.media.getBase64({
             mediaId: scenario.heightmapMedia.mediaId,
           });
@@ -577,17 +589,17 @@ export function App() {
             scenario.initialWaterLevel,
           );
           setObstacleRevision((r) => r + 1);
-          setExportMessage(`3D-Terrain „${scenario.name}“ geladen`);
-          setTimeout(() => setExportMessage(null), 2600);
+          showToast(`3D-Terrain „${scenario.name}“ geladen`, 2600);
         } catch {
-          setExportMessage(`Preset „${scenario.name}“ geladen (3D-Höhenkarte nicht mehr verfügbar)`);
-          setTimeout(() => setExportMessage(null), 2800);
+          showToast(
+            `Preset „${scenario.name}“ geladen (3D-Höhenkarte nicht mehr verfügbar)`,
+          );
         }
       } else if (scenario.damBreak || scenario.tsunamiPulse) {
         engineRef.current.triggerFloodWave(scenario.config.solverMode);
       }
     },
-    [setAppState],
+    [setAppState, showToast],
   );
 
   const handleDeleteCustomScenario = useCallback(
@@ -607,11 +619,13 @@ export function App() {
     setTelemetryHistory([]);
   }, [config]);
 
-  const handleEngineMutated = useCallback((msg: string) => {
-    setObstacleRevision((r) => r + 1);
-    setExportMessage(msg);
-    setTimeout(() => setExportMessage(null), 2800);
-  }, []);
+  const handleEngineMutated = useCallback(
+    (msg: string) => {
+      setObstacleRevision((r) => r + 1);
+      showToast(msg);
+    },
+    [showToast],
+  );
 
   const handleResetTilt = useCallback(() => {
     engineRef.current.setTilt(0, 0);
@@ -626,6 +640,15 @@ export function App() {
     (sample: TelemetrySample, probe: ProbeData | null) => {
       setTelemetry(sample);
       setProbeData(probe);
+      audioEngineRef.current?.updateFromTelemetry({
+        avgVelocityMs: sample.avgVelocity,
+        maxVelocityMs: sample.conservation.maxVelocityMs,
+        kineticEnergyJ: sample.kineticEnergyJ,
+        maxFroude: sample.maxFroude ?? 0,
+        turbulenceIndex: sample.turbulenceIndex,
+        temperatureC: config.temperatureC,
+        isPlaying,
+      });
       setTelemetryHistory((prev) => {
         const next = [...prev, sample];
         return next.length > 180 ? next.slice(next.length - 180) : next;
@@ -644,11 +667,15 @@ export function App() {
         });
       }
     },
-    [],
+    [config.temperatureC, isPlaying],
   );
 
   const handleObstaclesChanged = useCallback(() => {
     setObstacleRevision((r) => r + 1);
+  }, []);
+
+  const handleTiltChange = useCallback((x: number, z: number) => {
+    setTiltAngles({ x, z });
   }, []);
 
   // Single central, renderer-independent simulation & telemetry clock (PASS03-A)
@@ -667,13 +694,24 @@ export function App() {
     setProbeHistory([]);
   }, []);
 
-  const showToast = (msg: string) => {
-    setExportMessage(msg);
-    setTimeout(() => setExportMessage(null), 2800);
-  };
+  useEffect(() => {
+    if (!isPlaying && audioEngineRef.current?.isEnabled()) {
+      audioEngineRef.current.updateFromTelemetry({
+        avgVelocityMs: 0,
+        maxVelocityMs: 0,
+        kineticEnergyJ: 0,
+        maxFroude: 0,
+        turbulenceIndex: 0,
+        temperatureC: config.temperatureC,
+        isPlaying: false,
+      });
+    }
+  }, [isPlaying, config.temperatureC]);
 
   useEffect(() => {
     return () => {
+      audioEngineRef.current?.dispose();
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
       if (recordTimerRef.current) clearInterval(recordTimerRef.current);
       const rec = mediaRecorderRef.current;
       if (rec && rec.state !== 'inactive') {
@@ -685,6 +723,46 @@ export function App() {
       }
     };
   }, []);
+
+  const handleToggleAudio = useCallback(async () => {
+    if (!audioEngineRef.current) {
+      audioEngineRef.current = new WaterAudioEngine();
+    }
+    const next = !audioEnabled;
+    const active = await audioEngineRef.current.setEnabled(next);
+    setAudioEnabled(active);
+    showToast(active ? 'Physikbasiertes Wasser-Audio aktiviert' : 'Wasser-Audio stummgeschaltet');
+  }, [audioEnabled, showToast]);
+
+  const handleApplyTopographicTemplate = useCallback(
+    (templateId: TopographicTemplateId) => {
+      const spec = TOPOGRAPHIC_TEMPLATES.find((t) => t.id === templateId);
+      if (!spec) return;
+      const hm = generateTopographicTemplate(templateId, config.gridSize);
+      engineRef.current.applyHeightmap(hm, config.gridSize, config, spec.initialWaterLevel);
+      setObstacleRevision((r) => r + 1);
+      setTelemetryHistory([]);
+      setProbeHistory([]);
+      showToast(`3D-Gelände geladen: ${spec.label}`);
+    },
+    [config, showToast],
+  );
+
+  const handleImportHeightmapFile = useCallback(
+    async (file: File) => {
+      try {
+        const decoded = await decodeImageFileToHeightmap(file, config.gridSize, 1.48);
+        engineRef.current.applyHeightmap(decoded.heightmap, decoded.gridSize, config, 0.62);
+        setObstacleRevision((r) => r + 1);
+        setTelemetryHistory([]);
+        setProbeHistory([]);
+        showToast(`Höhenkarte importiert: ${file.name} (${decoded.gridSize}×${decoded.gridSize})`);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Höhenkarte konnte nicht geladen werden');
+      }
+    },
+    [config, showToast],
+  );
 
   const handleApplyAiScenario = useCallback(
     (spec: AiScenarioSpec) => {
@@ -723,7 +801,7 @@ export function App() {
       setProbeHistory([]);
       showToast(`KI-Szenario aktiv: ${spec.name}`);
     },
-    [config, setAppState],
+    [config, setAppState, showToast],
   );
 
   const handleExportProbeCsv = async () => {
@@ -1065,14 +1143,16 @@ export function App() {
     }
   };
 
-  const handleExportAlgorithm = async () => {
-    try {
-      await exportSolverAlgorithmCode(config.solverMode, config);
-      showToast(`Engine-Algorithmus (${config.solverMode.toUpperCase()}) exportiert`);
-    } catch {
-      showToast('Algorithmus-Export fehlgeschlagen');
-    }
-  };
+  const handleExportAlgorithm = useCallback(() => {
+    const eng = engineRef.current;
+    setTerrainSnapshotForExport({
+      gridSize: eng.n,
+      worldSizeM: WORLD_SIZE,
+      terrain: new Float32Array(eng.terrain),
+      obstacleTop: new Float32Array(eng.obstacleTop),
+    });
+    setShowEngineExport(true);
+  }, []);
 
   const phaseLabel =
     config.temperatureC <= 0
@@ -1081,12 +1161,63 @@ export function App() {
         ? 'Dampf'
         : 'Flüssig';
 
+  useEffect(() => {
+    const TOOL_KEYS: ToolMode[] = [
+      'orbit',
+      'tilt',
+      'water',
+      'destroy',
+      'impulse',
+      'terrain',
+      'voxel',
+      'probe',
+    ];
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      const key = e.key.toLowerCase();
+      if (e.code === 'Space') {
+        e.preventDefault();
+        setIsPlaying((p) => !p);
+      } else if (key === 's') {
+        setIsPlaying(false);
+        setStepSignal((s) => s + 1);
+      } else if (key === 'r') {
+        handleReset();
+      } else if (key === 'f') {
+        handleTriggerFlood();
+      } else if (key === 'h') {
+        setCinemaMode((c) => !c);
+      } else if (key === 'p') {
+        setShowCrossSection((v) => !v);
+      } else if (key >= '1' && key <= '8') {
+        const nextTool = TOOL_KEYS[Number(key) - 1];
+        if (nextTool === 'voxel') {
+          updateConfig({ voxelMode: true });
+          setToolMode('voxel');
+        } else if (nextTool) {
+          setToolMode(nextTool);
+          if (nextTool !== 'orbit' && config.voxelMode) {
+            updateConfig({ voxelMode: false });
+          }
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [config.voxelMode, handleReset, handleTriggerFlood, updateConfig]);
+
   return (
-    <div className="flex flex-col md:flex-row h-full w-full min-h-0 overflow-hidden bg-[#060b14] text-slate-100 select-none">
-      <link
-        rel="stylesheet"
-        href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&family=Space+Grotesk:wght@500;700&display=swap"
-      />
+    <div className="relative h-full w-full min-h-0 overflow-hidden bg-[#060b14] text-slate-100 select-none">
 
       <IntroModal
         open={showIntro}
@@ -1098,8 +1229,36 @@ export function App() {
         }}
       />
 
-      {/* MAIN 3D VIEWPORT */}
-      <main className="order-1 relative w-full h-[44vh] min-h-[260px] shrink-0 md:h-full md:min-h-0 md:min-w-0 md:flex-1 overflow-hidden bg-[#060b14]">
+      <GameEngineExportModal
+        open={showEngineExport}
+        config={config}
+        terrainSnapshot={terrainSnapshotForExport}
+        onClose={() => setShowEngineExport(false)}
+        onNotify={showToast}
+      />
+
+      {/* MAIN 3D VIEWPORT (with Drag & Drop Heightmap Support) */}
+      <main
+        data-testid="viewport-stage"
+        data-state={isPlaying ? 'playing' : 'paused'}
+        onDragOver={(e) => {
+          e.preventDefault();
+          if (!isDraggingHeightmap) setIsDraggingHeightmap(true);
+        }}
+        onDragLeave={(e) => {
+          if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+          setIsDraggingHeightmap(false);
+        }}
+        onDrop={(e) => {
+          e.preventDefault();
+          setIsDraggingHeightmap(false);
+          const file = e.dataTransfer.files?.[0];
+          if (file) {
+            void handleImportHeightmapFile(file);
+          }
+        }}
+        className="relative w-full h-full overflow-hidden bg-[#060b14]"
+      >
         <div className="absolute inset-0">
           <ViewportRouter
             canvasRef={canvasRef}
@@ -1116,210 +1275,422 @@ export function App() {
             onDiagnostics={handleGpuDiagnostics}
             terrainRaise={terrainRaise}
             obstacleRevision={obstacleRevision}
-            onObstaclesChanged={() => setObstacleRevision((r) => r + 1)}
-            onTiltChange={(x, z) => setTiltAngles({ x, z })}
+            onObstaclesChanged={handleObstaclesChanged}
+            onTiltChange={handleTiltChange}
             handCursorRef={handCursorRef}
             aiTextures={aiTextures}
+            cameraPreset={cameraPreset}
+            cameraPresetNonce={cameraPresetNonce}
+            skyPreset={skyPreset}
           />
         </div>
 
-        {/* Top-Left Compact Controls */}
-        <div className="absolute top-3 left-3 z-10 flex flex-wrap items-center gap-1.5">
-          <div className="flex items-center gap-1 rounded-xl bg-slate-950/85 backdrop-blur-md border border-slate-800/90 p-1 shadow-lg">
-            <button
-              type="button"
-              onClick={() => setIsPlaying((p) => !p)}
-              title={isPlaying ? 'Pause' : 'Starten'}
-              className={`p-2 rounded-lg transition-colors cursor-pointer ${
-                isPlaying
-                  ? 'bg-cyan-500/20 text-cyan-300 hover:bg-cyan-500/30'
-                  : 'bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30'
+        {isDraggingHeightmap && (
+          <div className="absolute inset-3 z-30 rounded-2xl border-2 border-dashed border-cyan-300/75 bg-slate-950/75 flex flex-col items-center justify-center gap-2 text-center pointer-events-none">
+            <Upload size={28} className="text-cyan-300" />
+            <div className="text-sm font-semibold text-white">
+              Höhenkarte hier ablegen (.png, .jpg, .raw, .pgm)
+            </div>
+            <div className="text-xs text-sky-200/75">
+              Formt sofort das 3D-Becken und flutet das neue Gelände
+            </div>
+          </div>
+        )}
+
+        {/* Unified Liquid-Glass Top HUD Row */}
+        <div
+          className={`absolute top-2.5 left-2.5 z-10 flex items-start justify-between gap-2 pointer-events-none ${
+            cinemaMode ? 'right-2.5 md:right-[108px]' : 'right-2.5 md:right-[338px]'
+          }`}
+        >
+          {/* Left Stack: Primary Controls + Camera Presets */}
+          <div className="flex flex-col items-start gap-1.5 min-w-0 pointer-events-auto">
+            <div
+              onClick={topHudRipples.triggerRipple}
+              className="liquid-glass-hud flex items-center gap-0.5 rounded-full px-1.5 py-1 max-w-full overflow-x-auto"
+            >
+              <LiquidRippleOverlay ripples={topHudRipples.ripples} />
+              <button
+                type="button"
+                onClick={() => setIsPlaying((p) => !p)}
+                title={isPlaying ? 'Pause (Leertaste)' : 'Starten (Leertaste)'}
+                aria-label={isPlaying ? 'Simulation pausieren' : 'Simulation starten'}
+                className={`liquid-btn p-1.5 sm:p-2 rounded-full cursor-pointer shrink-0 ${
+                  isPlaying
+                    ? 'bg-sky-400/25 text-white hover:bg-sky-400/35'
+                    : 'bg-emerald-400/25 text-emerald-100 hover:bg-emerald-400/35'
+                }`}
+              >
+                {isPlaying ? <Pause size={15} /> : <Play size={15} />}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setIsPlaying(false);
+                  setStepSignal((s) => s + 1);
+                }}
+                title="Einzelschritt 1/60s (S)"
+                aria-label="Einzelschritt ausführen"
+                className="liquid-btn p-1.5 sm:p-2 rounded-full text-sky-100/80 hover:text-white hover:bg-white/10 cursor-pointer shrink-0"
+              >
+                <SkipForward size={15} />
+              </button>
+              <button
+                type="button"
+                onClick={handleReset}
+                title="Experiment zurücksetzen (R)"
+                aria-label="Experiment zurücksetzen"
+                className="liquid-btn p-1.5 sm:p-2 rounded-full text-sky-100/80 hover:text-white hover:bg-white/10 cursor-pointer shrink-0"
+              >
+                <RotateCcw size={15} />
+              </button>
+              <div className="hidden sm:block w-px h-4 bg-white/12 mx-1 shrink-0" />
+              <button
+                type="button"
+                onClick={handleTriggerFlood}
+                title="Flutwelle auslösen (F)"
+                aria-label="Flutwelle auslösen"
+                className="liquid-btn flex items-center gap-1.5 px-2.5 py-1.5 rounded-full text-xs font-medium text-cyan-200 hover:text-white hover:bg-sky-400/18 cursor-pointer shrink-0 whitespace-nowrap"
+              >
+                <CloudRain size={14} />
+                <span className="hidden 2xl:inline">Flutwelle</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => engineRef.current.adjustGlobalWaterLevel(0.24, config)}
+                title="Wasser gleichmäßig hinzufügen (+0,24 m)"
+                aria-label="Wasser hinzufügen"
+                className="liquid-btn hidden sm:flex items-center gap-1 px-2 py-1.5 rounded-full text-xs font-medium text-sky-100/85 hover:text-white hover:bg-white/10 cursor-pointer shrink-0 whitespace-nowrap"
+              >
+                <Plus size={14} />
+                <span className="hidden 2xl:inline">Wasser</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => engineRef.current.adjustGlobalWaterLevel(-0.24, config)}
+                title="Wasser ablassen (−0,24 m)"
+                aria-label="Wasser ablassen"
+                className="liquid-btn hidden sm:flex items-center gap-1 px-2 py-1.5 rounded-full text-xs font-medium text-sky-100/85 hover:text-amber-200 hover:bg-white/10 cursor-pointer shrink-0 whitespace-nowrap"
+              >
+                <Minus size={14} />
+                <span className="hidden 2xl:inline">Ablassen</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => engineRef.current.adjustGlobalWaterLevel(-100, config)}
+                title="Becken komplett leeren"
+                className="liquid-btn hidden 2xl:block px-2.5 py-1.5 rounded-full text-[11px] font-medium text-rose-200/85 hover:text-rose-100 hover:bg-rose-400/18 cursor-pointer shrink-0 whitespace-nowrap"
+              >
+                Leeren
+              </button>
+              <div className="hidden sm:block w-px h-4 bg-white/12 mx-1 shrink-0" />
+              <button
+                type="button"
+                onClick={() => setShowCrossSection((v) => !v)}
+                title="Live-Querschnittsprofil anzeigen (P)"
+                aria-label="Live-Querschnittsprofil umschalten"
+                className={`liquid-btn flex items-center gap-1 px-2 py-1.5 rounded-full text-xs font-medium cursor-pointer shrink-0 whitespace-nowrap ${
+                  showCrossSection
+                    ? 'liquid-glass-chip-active'
+                    : 'text-sky-100/80 hover:text-white hover:bg-white/10'
+                }`}
+              >
+                <Activity size={14} />
+                <span className="hidden 2xl:inline">Profil</span>
+              </button>
+              <button
+                type="button"
+                data-testid="open-engine-export-btn"
+                onClick={handleExportAlgorithm}
+                title="Wasser-Code & Terrain-Heightmaps für Game-Engines exportieren (Unity, Unreal, Godot, Three.js, WebGPU)"
+                aria-label="Game-Engine Code exportieren"
+                className={`liquid-btn flex items-center gap-1 px-2.5 py-1.5 rounded-full text-xs font-medium cursor-pointer shrink-0 whitespace-nowrap ${
+                  showEngineExport
+                    ? 'liquid-glass-chip-active'
+                    : 'text-cyan-200/90 hover:text-white hover:bg-white/10'
+                }`}
+              >
+                <Code2 size={14} />
+                <span className="hidden xl:inline">Engine</span>
+              </button>
+              <button
+                type="button"
+                data-testid="toggle-audio-btn"
+                onClick={() => void handleToggleAudio()}
+                title={audioEnabled ? 'Wasser-Audio stummschalten' : 'Physikbasiertes Wasser-Audio einschalten'}
+                aria-label={audioEnabled ? 'Wasser-Audio stummschalten' : 'Wasser-Audio einschalten'}
+                className={`liquid-btn p-1.5 sm:p-2 rounded-full cursor-pointer shrink-0 ${
+                  audioEnabled
+                    ? 'bg-emerald-400/24 text-emerald-100'
+                    : 'text-sky-100/80 hover:text-white hover:bg-white/10'
+                }`}
+              >
+                {audioEnabled ? <Volume2 size={15} /> : <VolumeX size={15} />}
+              </button>
+              <button
+                type="button"
+                onClick={handleDownloadPng}
+                title="3D-Snapshot als PNG herunterladen"
+                aria-label="3D-Snapshot als PNG herunterladen"
+                className="liquid-btn hidden sm:block p-1.5 sm:p-2 rounded-full text-sky-100/80 hover:text-white hover:bg-white/10 cursor-pointer shrink-0"
+              >
+                <Camera size={15} />
+              </button>
+              <button
+                type="button"
+                onClick={handleSaveSnapshot}
+                disabled={saveStatus === 'saving'}
+                title="Snapshot lokal herunterladen"
+                aria-label="Snapshot lokal speichern"
+                className={`liquid-btn hidden md:block p-1.5 sm:p-2 rounded-full cursor-pointer shrink-0 ${
+                  saveStatus === 'saved'
+                    ? 'bg-emerald-400/22 text-emerald-200'
+                    : saveStatus === 'error'
+                      ? 'bg-rose-400/22 text-rose-200'
+                      : 'text-sky-100/80 hover:text-white hover:bg-white/10'
+                }`}
+              >
+                {saveStatus === 'saved' ? <Check size={15} /> : <Save size={15} />}
+              </button>
+              <button
+                type="button"
+                onClick={handleToggleVideoRecording}
+                title={
+                  isRecordingVideo
+                    ? 'Video-Aufnahme stoppen & herunterladen (WebM)'
+                    : '3D-Simulation als Video aufnehmen (WebM)'
+                }
+                aria-label={isRecordingVideo ? 'Video-Aufnahme stoppen' : 'Video aufnehmen'}
+                className={`liquid-btn hidden md:flex items-center gap-1 px-2 py-1.5 rounded-full text-xs font-medium cursor-pointer shrink-0 ${
+                  isRecordingVideo
+                    ? 'bg-rose-500/30 text-rose-100'
+                    : 'text-sky-100/80 hover:text-rose-200 hover:bg-white/10'
+                }`}
+              >
+                {isRecordingVideo ? (
+                  <>
+                    <Square size={12} className="fill-rose-400 text-rose-400" />
+                    <span
+                      className="tabular-nums text-[11px]"
+                      style={{ fontFamily: "'JetBrains Mono', monospace" }}
+                    >
+                      {Math.floor(recordingSeconds / 60)}:
+                      {String(recordingSeconds % 60).padStart(2, '0')}
+                    </span>
+                  </>
+                ) : (
+                  <Video size={15} />
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => setCinemaMode((c) => !c)}
+                title={cinemaMode ? 'Seitenleiste einblenden (H)' : 'Vollbild-Ansicht (H)'}
+                aria-label={cinemaMode ? 'Seitenleiste einblenden' : 'Vollbild-Ansicht aktivieren'}
+                className={`liquid-btn hidden sm:block p-1.5 sm:p-2 rounded-full cursor-pointer shrink-0 ${
+                  cinemaMode
+                    ? 'liquid-glass-chip-active'
+                    : 'text-sky-100/80 hover:text-white hover:bg-white/10'
+                }`}
+              >
+                {cinemaMode ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowIntro(true)}
+                title="Über TinyAqua"
+                aria-label="Über TinyAqua öffnen"
+                className="liquid-btn p-1.5 sm:p-2 rounded-full text-sky-200/75 hover:text-white hover:bg-white/10 cursor-pointer shrink-0"
+              >
+                <Info size={15} />
+              </button>
+            </div>
+
+            {/* Secondary Row: Compact 3D Camera View Presets (hidden in flat CPU 2D view) */}
+            {gpuDiag?.activeBackend !== 'cpu2d' && (
+              <div
+                className="liquid-glass-hud hidden sm:flex items-center gap-0.5 rounded-full p-0.5"
+              >
+                {(
+                  [
+                    { id: 'iso', label: 'Iso' },
+                    { id: 'top', label: 'Oben' },
+                    { id: 'side', label: 'Seite' },
+                    { id: 'closeup', label: 'Nah' },
+                  ] as const
+                ).map((cam) => (
+                  <button
+                    key={cam.id}
+                    type="button"
+                    onClick={() => handleSelectCameraPreset(cam.id)}
+                    title={`Kamera-Ansicht: ${cam.label}`}
+                    className={`liquid-glass-chip px-3 py-1 rounded-full text-[11px] font-medium cursor-pointer whitespace-nowrap ${
+                      cameraPreset === cam.id ? 'liquid-glass-chip-active' : ''
+                    }`}
+                  >
+                    {cam.label}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Right Cluster: Aerospace Mission Telemetry + 1-Click Phase Switcher */}
+          <div
+            data-testid="mission-telemetry-hud"
+            className="liquid-glass-hud pointer-events-auto shrink-0 flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[11px]"
+          >
+            <span
+              className="text-sky-300 font-bold text-[10px] uppercase tracking-wider"
+              style={{ fontFamily: "'JetBrains Mono', monospace" }}
+            >
+              {config.solverMode}
+            </span>
+            <span className="text-sky-200/25">·</span>
+            <span
+              className="text-sky-50 tabular-nums"
+              style={{ fontFamily: "'JetBrains Mono', monospace" }}
+            >
+              {telemetry ? telemetry.physicsMs.toFixed(1) : '0.0'}ms
+            </span>
+            <span className="text-sky-200/25 hidden lg:inline">·</span>
+            <span
+              className={`hidden lg:inline tabular-nums ${
+                telemetry?.conservation.isStable ? 'text-emerald-300' : 'text-amber-300'
               }`}
+              style={{ fontFamily: "'JetBrains Mono', monospace" }}
             >
-              {isPlaying ? <Pause size={15} /> : <Play size={15} />}
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setIsPlaying(false);
-                setStepSignal((s) => s + 1);
-              }}
-              title="Einzelschritt (1/60s)"
-              className="p-2 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
-            >
-              <SkipForward size={15} />
-            </button>
-            <button
-              type="button"
-              onClick={handleReset}
-              title="Experiment zurücksetzen"
-              className="p-2 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
-            >
-              <RotateCcw size={15} />
-            </button>
-            <div className="w-px h-5 bg-slate-800 mx-0.5" />
-            <button
-              type="button"
-              onClick={handleTriggerFlood}
-              title="Flutwelle auslösen"
-              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-sky-500/15 text-sky-300 hover:bg-sky-500/25 transition-colors cursor-pointer"
-            >
-              <CloudRain size={14} />
-              <span className="hidden sm:inline">Flutwelle</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => engineRef.current.adjustGlobalWaterLevel(0.24, config)}
-              title="Wasser gleichmäßig hinzufügen (+0,24 m)"
-              className="flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium bg-cyan-500/15 text-cyan-300 hover:bg-cyan-500/25 transition-colors cursor-pointer"
-            >
-              <Plus size={13} />
-              <span className="hidden md:inline">Wasser</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => engineRef.current.adjustGlobalWaterLevel(-0.24, config)}
-              title="Wasser ablassen (−0,24 m)"
-              className="flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium bg-amber-500/15 text-amber-300 hover:bg-amber-500/25 transition-colors cursor-pointer"
-            >
-              <Minus size={13} />
-              <span className="hidden md:inline">Ablassen</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => engineRef.current.adjustGlobalWaterLevel(-100, config)}
-              title="Becken komplett leeren"
-              className="px-2 py-1.5 rounded-lg text-[11px] font-medium text-rose-300 hover:bg-rose-500/20 transition-colors cursor-pointer"
-            >
-              Leeren
-            </button>
-            <div className="w-px h-5 bg-slate-800 mx-0.5" />
-            <button
-              type="button"
-              onClick={handleDownloadPng}
-              title="3D-Snapshot als PNG herunterladen"
-              className="p-2 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
-            >
-              <Camera size={15} />
-            </button>
-            <button
-              type="button"
-              onClick={handleSaveSnapshot}
-              disabled={saveStatus === 'saving'}
-              title="Snapshot lokal herunterladen"
-              className={`p-2 rounded-lg transition-colors cursor-pointer ${
-                saveStatus === 'saved'
-                  ? 'bg-emerald-500/20 text-emerald-300'
-                  : saveStatus === 'error'
-                    ? 'bg-rose-500/20 text-rose-300'
-                    : 'text-slate-300 hover:text-cyan-300 hover:bg-slate-800'
-              }`}
-            >
-              {saveStatus === 'saved' ? <Check size={15} /> : <Save size={15} />}
-            </button>
-            <button
-              type="button"
-              onClick={handleToggleVideoRecording}
-              title={
-                isRecordingVideo
-                  ? 'Video-Aufnahme stoppen & herunterladen (WebM)'
-                  : '3D-Simulation als Video aufnehmen (WebM)'
-              }
-              className={`flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
-                isRecordingVideo
-                  ? 'bg-rose-500/25 text-rose-200 ring-1 ring-rose-400/60'
-                  : 'text-slate-300 hover:text-rose-300 hover:bg-slate-800'
-              }`}
-            >
-              {isRecordingVideo ? (
+              CFL {telemetry ? telemetry.conservation.cflNumber.toFixed(2) : '0.00'}
+            </span>
+            {(() => {
+              const fr = telemetry?.maxFroude ?? 0;
+              const regimeShort =
+                fr >= 1.08
+                  ? 'Sup'
+                  : fr >= 0.92
+                    ? 'Trans'
+                    : fr >= 0.04
+                      ? 'Sub'
+                      : 'Ruhe';
+              const frColor =
+                fr >= 1.08
+                  ? 'text-rose-300'
+                  : fr >= 0.92
+                    ? 'text-amber-300'
+                    : fr >= 0.04
+                      ? 'text-cyan-300'
+                      : 'text-sky-200/70';
+              const massErr = telemetry?.conservation.massErrorPct ?? 0;
+              const molQuick = computeMolecularDensityState({
+                waterDensityKgM3: config.waterDensity,
+                temperatureC: config.temperatureC,
+                salinityPsu: systemParams.salinityPsu,
+              });
+              const molLabel =
+                molQuick.phase === 'vapor'
+                  ? `${molQuick.moleculesPerNm3.toFixed(2)}/nm³`
+                  : `${molQuick.moleculesPerNm3.toFixed(1)}/nm³`;
+              return (
                 <>
-                  <Square size={12} className="fill-rose-400 text-rose-400 animate-pulse" />
+                  <span className="text-sky-200/25 hidden xl:inline">·</span>
                   <span
-                    className="tabular-nums text-[11px]"
+                    title={`Froude-Regime (${regimeShort})`}
+                    className={`hidden xl:inline tabular-nums ${frColor}`}
                     style={{ fontFamily: "'JetBrains Mono', monospace" }}
                   >
-                    {Math.floor(recordingSeconds / 60)}:
-                    {String(recordingSeconds % 60).padStart(2, '0')}
+                    Fr {fr.toFixed(2)}
                   </span>
+                  <span className="text-sky-200/25 hidden 2xl:inline">·</span>
+                  <span
+                    title="Massenerhaltungsfehler ΔM"
+                    className={`hidden 2xl:inline tabular-nums ${
+                      Math.abs(massErr) < 0.5 ? 'text-emerald-300' : 'text-amber-300'
+                    }`}
+                    style={{ fontFamily: "'JetBrains Mono', monospace" }}
+                  >
+                    ΔM {Math.abs(massErr) < 0.005 ? '0.00' : massErr.toFixed(2)}%
+                  </span>
+                  <span className="text-sky-200/25 hidden xl:inline">·</span>
+                  <span
+                    title={
+                      telemetry?.impact
+                        ? `Wasser-Wucht: ${telemetry.impact.totalForceKn.toFixed(1)} kN (≈ ${telemetry.impact.equivalentMassTons.toFixed(2)} t) · ${telemetry.impact.severityLabel}`
+                        : 'Hydrodynamische Wasser-Wucht (kN)'
+                    }
+                    data-testid="hud-impact-readout"
+                    className={`hidden xl:inline tabular-nums ${
+                      telemetry?.impact?.severity === 'catastrophic'
+                        ? 'text-rose-300 font-semibold'
+                        : telemetry?.impact?.severity === 'flood' || telemetry?.impact?.severity === 'surge'
+                          ? 'text-amber-300'
+                          : 'text-sky-100'
+                    }`}
+                    style={{ fontFamily: "'JetBrains Mono', monospace" }}
+                  >
+                    {telemetry?.impact ? telemetry.impact.totalForceKn.toFixed(1) : '0.0'}kN
+                  </span>
+                  <span className="text-sky-200/25 hidden lg:inline">·</span>
+                  <button
+                    type="button"
+                    data-testid="open-molecular-density-btn"
+                    onClick={() => {
+                      setCinemaMode(false);
+                      setActiveTab('physics');
+                    }}
+                    title="Moleküldichte (H₂O/nm³) & Molekül-Mikroskop öffnen"
+                    className="hidden lg:inline-flex items-center gap-1 text-cyan-300 hover:text-white transition-colors cursor-pointer tabular-nums whitespace-nowrap shrink-0"
+                    style={{ fontFamily: "'JetBrains Mono', monospace" }}
+                  >
+                    <Atom size={11} className="shrink-0" />
+                    <span>{molLabel}</span>
+                  </button>
                 </>
-              ) : (
-                <Video size={15} />
-              )}
-            </button>
-            <button
-              type="button"
-              onClick={() => setShowIntro(true)}
-              title="Über TinyAqua"
-              className="p-2 rounded-lg text-slate-400 hover:text-cyan-300 hover:bg-slate-800 transition-colors cursor-pointer"
-            >
-              <Info size={15} />
-            </button>
-          </div>
-        </div>
-
-        {/* Top-Right Compact Telemetry Pill + 1-Click Phase Switcher */}
-        <div className="absolute top-3 right-3 z-10 flex items-center gap-2 rounded-xl bg-slate-950/85 backdrop-blur-md border border-slate-800/90 px-2.5 py-1.5 text-xs shadow-lg">
-          <span
-            className="px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-300 font-bold text-[10px] uppercase"
-            style={{ fontFamily: "'JetBrains Mono', monospace" }}
-          >
-            {config.solverMode}
-          </span>
-          <span
-            className="text-slate-100 tabular-nums"
-            style={{ fontFamily: "'JetBrains Mono', monospace" }}
-          >
-            {telemetry ? telemetry.physicsMs.toFixed(1) : '0.0'} ms
-          </span>
-          <span className="text-slate-700 hidden sm:inline">|</span>
-          <span
-            className={`hidden sm:inline tabular-nums ${
-              telemetry?.conservation.isStable ? 'text-emerald-400' : 'text-amber-400'
-            }`}
-            style={{ fontFamily: "'JetBrains Mono', monospace" }}
-          >
-            CFL {telemetry ? telemetry.conservation.cflNumber.toFixed(2) : '0.00'}
-          </span>
-          <span className="text-slate-700">|</span>
-          <div className="flex items-center gap-0.5">
-            <button
-              type="button"
-              onClick={() => updateConfig({ temperatureC: -12 })}
-              title="Gefrieren (−12 °C / Eis)"
-              className={`p-1 rounded-md transition-colors cursor-pointer ${
-                phaseLabel === 'Eis'
-                  ? 'bg-sky-400/25 text-sky-200 ring-1 ring-sky-400/50'
-                  : 'text-slate-400 hover:text-sky-300 hover:bg-slate-800'
-              }`}
-            >
-              <Snowflake size={13} />
-            </button>
-            <button
-              type="button"
-              onClick={() => updateConfig({ temperatureC: 20 })}
-              title="Flüssig (20 °C)"
-              className={`p-1 rounded-md transition-colors cursor-pointer ${
-                phaseLabel === 'Flüssig'
-                  ? 'bg-cyan-400/25 text-cyan-200 ring-1 ring-cyan-400/50'
-                  : 'text-slate-400 hover:text-cyan-300 hover:bg-slate-800'
-              }`}
-            >
-              <Droplets size={13} />
-            </button>
-            <button
-              type="button"
-              onClick={() => updateConfig({ temperatureC: 108 })}
-              title="Sieden & Dampf (108 °C)"
-              className={`p-1 rounded-md transition-colors cursor-pointer ${
-                phaseLabel === 'Dampf'
-                  ? 'bg-amber-400/25 text-amber-200 ring-1 ring-amber-400/50'
-                  : 'text-slate-400 hover:text-amber-300 hover:bg-slate-800'
-              }`}
-            >
-              <Flame size={13} />
-            </button>
+              );
+            })()}
+            <span className="hidden sm:inline text-white/15">|</span>
+            <div className="hidden sm:flex items-center gap-0.5">
+              <button
+                type="button"
+                onClick={() => updateConfig({ temperatureC: -12 })}
+                title="Gefrieren (−12 °C / Eis)"
+                aria-label="Temperatur auf minus 12 Grad setzen (Eis)"
+                className={`liquid-glass-chip p-1 rounded-full cursor-pointer ${
+                  phaseLabel === 'Eis'
+                    ? 'liquid-glass-chip-active'
+                    : ''
+                }`}
+              >
+                <Snowflake size={13} />
+              </button>
+              <button
+                type="button"
+                onClick={() => updateConfig({ temperatureC: 20 })}
+                title="Flüssig (20 °C)"
+                aria-label="Temperatur auf 20 Grad setzen (Flüssig)"
+                className={`liquid-glass-chip p-1 rounded-full cursor-pointer ${
+                  phaseLabel === 'Flüssig'
+                    ? 'liquid-glass-chip-active'
+                    : ''
+                }`}
+              >
+                <Droplets size={13} />
+              </button>
+              <button
+                type="button"
+                onClick={() => updateConfig({ temperatureC: 108 })}
+                title="Sieden & Dampf (108 °C)"
+                aria-label="Temperatur auf 108 Grad setzen (Dampf)"
+                className={`liquid-glass-chip p-1 rounded-full cursor-pointer ${
+                  phaseLabel === 'Dampf'
+                    ? 'liquid-glass-chip-active'
+                    : ''
+                }`}
+              >
+                <Flame size={13} />
+              </button>
+            </div>
             <span
-              className="ml-1 text-[11px] text-slate-200 font-medium tabular-nums"
+              className="text-[11px] text-sky-50 font-medium tabular-nums"
               style={{ fontFamily: "'JetBrains Mono', monospace" }}
             >
               {config.temperatureC}°C
@@ -1327,8 +1698,26 @@ export function App() {
           </div>
         </div>
 
-        {/* Bottom-Center Interactive 3D Tool Dock */}
-        <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-10 flex items-center gap-1 rounded-xl bg-slate-950/85 backdrop-blur-md border border-slate-800/90 p-1 shadow-xl max-w-[96%] overflow-x-auto">
+        {/* Live 2D Hydraulic Cross-Section Profile Overlay */}
+        {showCrossSection && (
+          <div className="absolute bottom-16 left-3 z-10 pointer-events-none">
+            <CrossSectionDrawer
+              engineRef={engineRef}
+              config={config}
+              probePos={probePos}
+              onClose={() => setShowCrossSection(false)}
+            />
+          </div>
+        )}
+
+        {/* Bottom-Center Interactive Liquid-Glass 3D Tool Dock */}
+        <div
+          onClick={dockRipples.triggerRipple}
+          className={`liquid-glass-hud absolute bottom-3 left-1/2 -translate-x-1/2 z-10 flex items-center gap-0.5 rounded-full p-1 max-w-[96%] overflow-x-auto ${
+            cinemaMode ? '' : 'md:left-[calc(50%-164px)]'
+          }`}
+        >
+          <LiquidRippleOverlay ripples={dockRipples.ripples} />
           {(
             [
               { id: 'orbit', label: 'Kamera', icon: Compass, title: 'Kamera drehen/schwenken (Maus 3 funktioniert immer)' },
@@ -1364,10 +1753,10 @@ export function App() {
                     }
                   }
                 }}
-                className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all cursor-pointer ${
+                className={`liquid-btn flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium cursor-pointer whitespace-nowrap ${
                   active
-                    ? 'bg-cyan-500 text-slate-950 shadow-sm'
-                    : 'text-slate-300 hover:text-white hover:bg-slate-800/80'
+                    ? 'liquid-dock-active font-semibold'
+                    : 'text-sky-100/80 hover:text-white hover:bg-white/10'
                 }`}
               >
                 <Icon size={14} />
@@ -1377,7 +1766,7 @@ export function App() {
           })}
 
           {toolMode === 'water' && (
-            <span className="ml-1 px-2 py-1 rounded-lg text-[10px] font-medium bg-cyan-500/15 text-cyan-200 border border-cyan-500/30 whitespace-nowrap">
+            <span className="ml-1 px-2.5 py-1 text-[10px] font-medium text-sky-200/85 whitespace-nowrap">
               Links + / Rechts − · Maus 3 Kamera
             </span>
           )}
@@ -1387,7 +1776,7 @@ export function App() {
               type="button"
               onClick={handleResetTilt}
               title="Becken wieder waagerecht (0°) ausrichten"
-              className="ml-1 px-2 py-1.5 rounded-lg text-[11px] font-semibold bg-sky-500/20 text-sky-200 border border-sky-500/40 hover:bg-sky-500/30 cursor-pointer whitespace-nowrap"
+              className="liquid-glass-pill ml-1 px-3 py-1.5 rounded-full text-[11px] font-semibold text-sky-100 cursor-pointer whitespace-nowrap"
             >
               0° Ausrichten
             </button>
@@ -1397,7 +1786,7 @@ export function App() {
             <button
               type="button"
               onClick={() => setTerrainRaise((r) => !r)}
-              className="ml-1 px-2 py-1.5 rounded-lg text-[11px] font-semibold bg-amber-500/20 text-amber-300 border border-amber-500/40 cursor-pointer"
+              className="liquid-glass-pill ml-1 px-3 py-1.5 rounded-full text-[11px] font-semibold text-amber-200 cursor-pointer whitespace-nowrap"
             >
               {toolMode === 'voxel'
                 ? terrainRaise
@@ -1417,610 +1806,914 @@ export function App() {
                 if (toolMode === 'voxel') setToolMode('orbit');
               }}
               title="Voxel-Modus beenden und zur normalen 3D-Ansicht zurückkehren"
-              className="ml-1 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-rose-500/20 text-rose-200 border border-rose-500/40 hover:bg-rose-500/30 transition-colors cursor-pointer whitespace-nowrap"
+              className="liquid-btn ml-1 px-3 py-1.5 rounded-full text-[11px] font-semibold bg-rose-500/24 text-rose-100 hover:bg-rose-500/36 cursor-pointer whitespace-nowrap"
             >
               Zurück zu 3D
             </button>
           )}
         </div>
 
-        {/* Export / Benchmark Toast */}
+        {/* Liquid-Glass Toast */}
         {exportMessage && (
-          <div className="absolute bottom-14 left-1/2 -translate-x-1/2 z-20 px-3.5 py-1.5 rounded-full bg-cyan-500/95 text-slate-950 text-xs font-semibold shadow-lg">
+          <div className="liquid-glass-hud liquid-toast-enter absolute bottom-16 left-1/2 -translate-x-1/2 z-20 px-4 py-1.5 rounded-full text-sky-50 text-xs font-medium">
             {exportMessage}
           </div>
         )}
       </main>
 
-      {/* INSPECTOR SIDEBAR */}
-      <aside className="order-2 flex-1 min-h-0 flex flex-col w-full md:w-[385px] lg:w-[415px] md:flex-none md:shrink-0 md:h-full bg-[#0b1322] border-t md:border-t-0 md:border-l border-slate-800/90 overflow-hidden">
-        {/* 7-Tab Navigation */}
-        <div className="grid grid-cols-7 border-b border-slate-800 bg-[#080f1c] shrink-0">
-          {(
-            [
-              { id: 'lab', label: 'Labor', icon: Layers },
-              { id: 'ai', label: 'KI-Lab', icon: Cpu },
-              { id: 'physics', label: 'Physik', icon: Sliders },
-              { id: 'system', label: 'System', icon: Globe },
-              { id: 'verification', label: 'Prüfung', icon: ShieldCheck },
-              { id: 'benchmark', label: 'Bench', icon: BarChart3 },
-              { id: 'docs', label: 'Doku', icon: BookOpen },
-            ] as const
-          ).map((tab) => {
-            const Icon = tab.icon;
-            const active = activeTab === tab.id;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setActiveTab(tab.id)}
-                className={`flex flex-col items-center justify-center gap-1 py-2.5 text-[10px] font-medium border-b-2 transition-colors cursor-pointer ${
-                  active
-                    ? 'border-cyan-400 text-cyan-300 bg-cyan-500/5'
-                    : 'border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-900/60'
-                }`}
-              >
-                <Icon size={14} />
-                <span>{tab.label}</span>
-              </button>
-            );
-          })}
+      {/* COLLAPSED RIGHT-EDGE WATER-GLASS HANDLE */}
+      {cinemaMode && (
+        <button
+          type="button"
+          data-testid="expand-sidebar-btn"
+          onClick={() => setCinemaMode(false)}
+          title="Menü ausklappen (H)"
+          aria-label="Menü ausklappen"
+          className="liquid-glass-hud liquid-btn fixed md:absolute top-2.5 right-2.5 z-30 flex items-center gap-1.5 px-3.5 py-2 rounded-full text-xs font-semibold text-sky-50 hover:text-white cursor-pointer whitespace-nowrap"
+        >
+          <PanelRightOpen size={15} className="text-cyan-300" />
+          <span>Menü</span>
+        </button>
+      )}
+
+      {/* FLOATING COLLAPSIBLE WATER-LIQUID TRANSPARENT INSPECTOR */}
+      <aside
+        data-testid="inspector-sidebar"
+        aria-hidden={cinemaMode}
+        className={`liquid-glass-sidebar fixed md:absolute top-2.5 right-2.5 bottom-2.5 z-30 w-[calc(100%-20px)] max-w-[324px] md:w-[320px] rounded-[24px] flex flex-col overflow-hidden transition-[transform,opacity] duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] ${
+          cinemaMode
+            ? 'translate-x-[calc(100%+24px)] opacity-0 pointer-events-none'
+            : 'translate-x-0 opacity-100 pointer-events-auto'
+        }`}
+      >
+        {/* Streamlined 4-Tab Liquid Capsule Header + Collapse Handle */}
+        <div className="liquid-glass-tabs flex items-center gap-1.5 shrink-0 px-2.5 py-2">
+          <div className="liquid-glass-inset grid grid-cols-4 flex-1 min-w-0 p-0.5 rounded-full gap-0.5">
+            {(
+              [
+                {
+                  id: 'lab',
+                  label: 'Labor',
+                  icon: Layers,
+                  isActive: activeTab === 'lab',
+                  onSelect: () => setActiveTab('lab'),
+                },
+                {
+                  id: 'physics',
+                  label: 'Physik',
+                  icon: Sliders,
+                  isActive: activeTab === 'physics' || activeTab === 'system',
+                  onSelect: () => setActiveTab(activeTab === 'system' ? 'system' : 'physics'),
+                },
+                {
+                  id: 'ai',
+                  label: 'KI-Lab',
+                  icon: Cpu,
+                  isActive: activeTab === 'ai',
+                  onSelect: () => setActiveTab('ai'),
+                },
+                {
+                  id: 'analysis',
+                  label: 'Analyse',
+                  icon: ShieldCheck,
+                  isActive:
+                    activeTab === 'verification' ||
+                    activeTab === 'benchmark' ||
+                    activeTab === 'docs',
+                  onSelect: () =>
+                    setActiveTab(
+                      activeTab === 'benchmark' || activeTab === 'docs'
+                        ? activeTab
+                        : 'verification',
+                    ),
+                },
+              ] as const
+            ).map((tab) => {
+              const Icon = tab.icon;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={tab.onSelect}
+                  className={`liquid-glass-chip flex items-center justify-center gap-1 py-1.5 rounded-full text-[11px] font-medium cursor-pointer whitespace-nowrap ${
+                    tab.isActive ? 'liquid-glass-chip-active font-semibold' : ''
+                  }`}
+                >
+                  <Icon size={11} />
+                  <span>{tab.label}</span>
+                </button>
+              );
+            })}
+          </div>
+          <button
+            type="button"
+            data-testid="collapse-sidebar-btn"
+            onClick={() => setCinemaMode(true)}
+            title="Menü einklappen (H)"
+            aria-label="Menü einklappen"
+            className="liquid-btn p-1.5 rounded-full text-sky-100/80 hover:text-white hover:bg-white/10 cursor-pointer shrink-0"
+          >
+            <PanelRightClose size={15} />
+          </button>
         </div>
 
-        {/* Scrollable Tab Body */}
-        <div className="flex-1 min-h-0 overflow-y-auto p-3.5 space-y-4">
-          {/* TAB 1: LABOR */}
-          {activeTab === 'lab' && (
+        {/* Sub-Navigation for Physik (Hydrodynamik | Ökosystem) */}
+        {(activeTab === 'physics' || activeTab === 'system') && (
+          <div className="px-3.5 pt-2.5 pb-0.5 shrink-0">
+            <div className="liquid-glass-inset grid grid-cols-2 gap-0.5 p-0.5 rounded-full">
+              <button
+                type="button"
+                onClick={() => setActiveTab('physics')}
+                className={`liquid-glass-chip flex items-center justify-center gap-1 py-1 rounded-full text-[11px] font-medium cursor-pointer ${
+                  activeTab === 'physics' ? 'liquid-glass-chip-active' : ''
+                }`}
+              >
+                <Sliders size={11} />
+                <span>Hydrodynamik</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('system')}
+                className={`liquid-glass-chip flex items-center justify-center gap-1 py-1 rounded-full text-[11px] font-medium cursor-pointer ${
+                  activeTab === 'system' ? 'liquid-glass-chip-active' : ''
+                }`}
+              >
+                <Globe size={11} />
+                <span>Ökosystem</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Sub-Navigation for Analyse (Prüfung | Bench | Doku) */}
+        {(activeTab === 'verification' || activeTab === 'benchmark' || activeTab === 'docs') && (
+          <div className="px-3.5 pt-2.5 pb-0.5 shrink-0">
+            <div className="liquid-glass-inset grid grid-cols-3 gap-0.5 p-0.5 rounded-full">
+              <button
+                type="button"
+                onClick={() => setActiveTab('verification')}
+                className={`liquid-glass-chip flex items-center justify-center gap-1 py-1 rounded-full text-[11px] font-medium cursor-pointer ${
+                  activeTab === 'verification' ? 'liquid-glass-chip-active' : ''
+                }`}
+              >
+                <ShieldCheck size={11} />
+                <span>Prüfung</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('benchmark')}
+                className={`liquid-glass-chip flex items-center justify-center gap-1 py-1 rounded-full text-[11px] font-medium cursor-pointer ${
+                  activeTab === 'benchmark' ? 'liquid-glass-chip-active' : ''
+                }`}
+              >
+                <BarChart3 size={11} />
+                <span>Bench</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('docs')}
+                className={`liquid-glass-chip flex items-center justify-center gap-1 py-1 rounded-full text-[11px] font-medium cursor-pointer ${
+                  activeTab === 'docs' ? 'liquid-glass-chip-active' : ''
+                }`}
+              >
+                <BookOpen size={11} />
+                <span>Doku</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Compact Scrollable Tab Body */}
+        <div
+          key={activeTab}
+          className="liquid-panel-enter flex-1 min-h-0 overflow-y-auto px-3.5 py-2 space-y-1.5"
+        >
+          {/* TAB 1: COMPACT LABOR (ZERO ENDLESS SCROLLING) */}
+          {activeTab === 'lab' && (() => {
+            const activePreset = EXPERIMENT_PRESETS.find((p) => p.id === config.presetId);
+            const activeSolverDoc = SOLVER_DOCS.find((s) => s.id === config.solverMode);
+            return (
             <>
-              <section className="space-y-2">
-                <h3
-                  className="text-xs font-bold uppercase tracking-wider text-slate-400"
-                  style={{ fontFamily: "'Space Grotesk', sans-serif" }}
-                >
-                  Referenz- &amp; 3D-Experimente
-                </h3>
-                <div className="space-y-1.5">
+              {/* 1. Experimente — Recessed Liquid Trough */}
+              <section className="liquid-glass-section space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold tracking-tight text-white">Experiment</span>
+                  <span className="text-[10px] text-cyan-200/85 truncate">
+                    {activePreset?.shortTag ?? config.presetId}
+                  </span>
+                </div>
+                <div className="liquid-glass-inset p-0.5 rounded-xl grid grid-cols-2 gap-0.5">
                   {EXPERIMENT_PRESETS.map((preset) => {
                     const selected = config.presetId === preset.id;
                     return (
                       <button
                         key={preset.id}
                         type="button"
+                        title={`${preset.name} — ${preset.description}`}
                         onClick={() => handleSelectPreset(preset.id)}
-                        className={`w-full text-left p-2.5 rounded-xl border transition-all cursor-pointer ${
-                          selected
-                            ? 'bg-cyan-500/12 border-cyan-400/60 shadow-sm'
-                            : 'bg-slate-900/60 border-slate-800/80 hover:border-slate-700'
+                        className={`liquid-glass-chip px-2 py-[3px] rounded-lg text-[10.5px] font-medium text-left truncate cursor-pointer ${
+                          selected ? 'liquid-glass-chip-active font-semibold' : ''
                         }`}
                       >
-                        <div className="flex items-center justify-between gap-2 mb-0.5">
-                          <span className="text-xs font-semibold text-white">
-                            {preset.name}
-                          </span>
-                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-cyan-300 font-medium shrink-0">
-                            {preset.shortTag}
-                          </span>
-                        </div>
-                        <p className="text-[11px] text-slate-400 leading-snug">
-                          {preset.description}
-                        </p>
+                        {preset.shortTag}
                       </button>
                     );
                   })}
                 </div>
               </section>
 
-              <section className="space-y-2">
-                <h3
-                  className="text-xs font-bold uppercase tracking-wider text-slate-400"
-                  style={{ fontFamily: "'Space Grotesk', sans-serif" }}
-                >
-                  Numerisches Verfahren (Solver)
-                </h3>
-                <div className="grid grid-cols-2 gap-1.5">
-                  {SOLVER_DOCS.map((s) => {
-                    const active = config.solverMode === s.id;
-                    return (
-                      <button
-                        key={s.id}
-                        type="button"
-                        onClick={() => updateConfig({ solverMode: s.id })}
-                        className={`p-2 rounded-xl border text-left transition-all cursor-pointer ${
-                          active
-                            ? 'bg-sky-500/18 border-sky-400/70 text-white'
-                            : 'bg-slate-900/60 border-slate-800/80 text-slate-300 hover:border-slate-700'
-                        }`}
-                      >
-                        <div className="flex items-center justify-between gap-1">
-                          <span
-                            className="text-xs font-bold uppercase"
-                            style={{ fontFamily: "'JetBrains Mono', monospace" }}
-                          >
-                            {s.id}
-                          </span>
-                          <span className="text-[9px] px-1 py-0.5 rounded bg-slate-800 text-slate-300">
-                            {s.classification === 'Analytisch (Visuell)'
-                              ? 'Visuell'
-                              : s.classification}
-                          </span>
-                        </div>
-                        <div className="text-[10px] text-slate-400 mt-0.5 line-clamp-2">
-                          {s.name.split('–')[1]?.trim() ?? s.name}
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
-              </section>
-
-              <section className="space-y-2">
-                <h3
-                  className="text-xs font-bold uppercase tracking-wider text-slate-400"
-                  style={{ fontFamily: "'Space Grotesk', sans-serif" }}
-                >
-                  Rendering- &amp; Visualisierungsmodus
-                </h3>
-                <div className="grid grid-cols-2 gap-1.5">
-                  {RENDER_OPTIONS.map((r) => {
-                    const active = config.renderMode === r.id;
-                    return (
-                      <button
-                        key={r.id}
-                        type="button"
-                        onClick={() => updateConfig({ renderMode: r.id })}
-                        className={`px-2.5 py-2 rounded-lg text-xs font-medium border text-left transition-all cursor-pointer flex items-center justify-between gap-1 ${
-                          active
-                            ? 'bg-cyan-500/20 border-cyan-400 text-cyan-200'
-                            : 'bg-slate-900/60 border-slate-800 text-slate-300 hover:border-slate-700'
-                        }`}
-                      >
-                        <span className="truncate">{r.label}</span>
-                        <span className="text-[9px] text-slate-400 shrink-0">
-                          {r.origin === 'visual' ? 'Vis.' : 'Mess.'}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </section>
-
-              {/* WebGPU / WebGL2 / CPU Grafik-Pipeline (entkoppelt von Physik-Auflösung & dt) */}
-              <section className="rounded-xl bg-slate-900/80 border border-cyan-500/25 p-2.5 space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <span
-                    className="text-[11px] font-bold uppercase tracking-wider text-cyan-300"
-                    style={{ fontFamily: "'Space Grotesk', sans-serif" }}
+              {/* 1b. Moleküldichte (Direkt-Regler) & Realistische Wasser-Wucht */}
+              {(() => {
+                const labMol = computeMolecularDensityState({
+                  waterDensityKgM3: config.waterDensity,
+                  temperatureC: config.temperatureC,
+                  salinityPsu: systemParams.salinityPsu,
+                });
+                const nVal = massDensityToNumberDensityNm3(config.waterDensity);
+                const minN = 23.4;
+                const maxN = 46.8;
+                const pctN = Math.max(0, Math.min(100, ((nVal - minN) / (maxN - minN)) * 100));
+                const impact = telemetry?.impact;
+                const impactColor =
+                  impact?.severity === 'catastrophic'
+                    ? 'text-rose-300'
+                    : impact?.severity === 'flood' || impact?.severity === 'surge'
+                      ? 'text-amber-300'
+                      : impact?.severity === 'flow'
+                        ? 'text-cyan-200'
+                        : 'text-sky-100';
+                return (
+                  <section
+                    data-testid="lab-density-impact-card"
+                    className="liquid-glass-section space-y-1.5"
                   >
-                    Grafik-Pipeline
-                  </span>
-                  <span
-                    className={`text-[9.5px] px-1.5 py-0.5 rounded font-bold uppercase ${
-                      gpuDiag?.activeBackend === 'webgpu'
-                        ? 'bg-emerald-500/20 text-emerald-300'
-                        : gpuDiag?.activeBackend === 'webgl2'
-                          ? 'bg-sky-500/20 text-sky-300'
-                          : 'bg-amber-500/20 text-amber-300'
-                    }`}
-                    style={{ fontFamily: "'JetBrains Mono', monospace" }}
-                  >
-                    {gpuDiag?.activeBackend ?? 'prüfe…'}
-                  </span>
-                </div>
-
-                {/* Backend Selection */}
-                <div className="grid grid-cols-4 gap-1">
-                  {(
-                    [
-                      { id: 'auto', label: 'Auto' },
-                      { id: 'webgpu', label: 'WebGPU' },
-                      { id: 'webgl2', label: 'WebGL2' },
-                      { id: 'cpu2d', label: 'CPU 2D' },
-                    ] as const
-                  ).map((b) => (
-                    <button
-                      key={b.id}
-                      type="button"
-                      onClick={() => updateGraphics({ backendPreference: b.id })}
-                      className={`py-1 rounded text-[10px] font-semibold border cursor-pointer ${
-                        graphics.backendPreference === b.id
-                          ? 'bg-cyan-500/20 border-cyan-400 text-cyan-200'
-                          : 'bg-slate-950 border-slate-800 text-slate-400 hover:border-slate-700'
-                      }`}
-                    >
-                      {b.label}
-                    </button>
-                  ))}
-                </div>
-
-                {/* WebGPU Pipeline Controls (decoupled from physics grid/dt) */}
-                {gpuDiag?.activeBackend === 'webgpu' && (
-                  <div className="space-y-1.5 pt-1 border-t border-slate-800/80">
-                    <SliderField
-                      label="Render-Skala (nur Grafik)"
-                      value={graphics.renderScale}
-                      min={0.5}
-                      max={2.0}
-                      step={0.1}
-                      unit="×"
-                      onChange={(v) => updateGraphics({ renderScale: v })}
-                    />
-                    <div className="flex items-center justify-between text-[10px]">
-                      <span className="text-slate-400">Tone Mapping (HDR)</span>
-                      <div className="flex gap-1">
-                        {(['agx', 'aces'] as const).map((tm) => (
-                          <button
-                            key={tm}
-                            type="button"
-                            onClick={() => updateGraphics({ toneMapping: tm })}
-                            className={`px-2 py-0.5 rounded uppercase font-semibold border cursor-pointer ${
-                              graphics.toneMapping === tm
-                                ? 'bg-cyan-500/20 border-cyan-400 text-cyan-200'
-                                : 'bg-slate-950 border-slate-800 text-slate-400'
-                            }`}
-                          >
-                            {tm}
-                          </button>
-                        ))}
+                    <div className="flex items-center justify-between gap-1.5">
+                      <div className="flex items-center gap-1.5 text-[11px] font-semibold text-white min-w-0">
+                        <Atom size={12} className="text-cyan-300 shrink-0" />
+                        <span className="truncate">Moleküldichte & Wucht</span>
                       </div>
-                    </div>
-                    <div className="grid grid-cols-2 gap-1 text-[10px]">
-                      {(
-                        [
-                          ['enableSsr', 'SSR Reflexion'],
-                          ['enableGtao', 'GTAO + SSGI'],
-                          ['enablePcss', 'PCSS Schatten'],
-                          ['enableCaustics', 'Caustics'],
-                          ['enableVolumetricFog', 'Vol. Nebel'],
-                          ['enableBloom', 'Bloom (HDR)'],
-                          ['enableTaa', 'TAA Glättung'],
-                          ['adaptiveResolution', 'Adapt. Skala'],
-                        ] as const
-                      ).map(([key, label]) => (
-                        <button
-                          key={key}
-                          type="button"
-                          onClick={() => updateGraphics({ [key]: !graphics[key] })}
-                          className={`px-2 py-1 rounded border text-left transition-colors cursor-pointer ${
-                            graphics[key]
-                              ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-200'
-                              : 'bg-slate-950 border-slate-800 text-slate-500'
-                          }`}
-                        >
-                          {graphics[key] ? '✓ ' : '○ '}
-                          {label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                {/* Honest Live Hardware & Timing Diagnostics */}
-                {gpuDiag && (
-                  <div
-                    className="p-2 rounded-lg bg-slate-950/90 border border-slate-800/90 text-[9.5px] space-y-0.5 text-slate-300 tabular-nums"
-                    style={{ fontFamily: "'JetBrains Mono', monospace" }}
-                  >
-                    <div className="truncate text-slate-200" title={gpuDiag.adapterName}>
-                      Adapter: {gpuDiag.adapterName}
-                    </div>
-                    <div className="flex justify-between">
-                      <span>Auflösung: {gpuDiag.renderWidth}×{gpuDiag.renderHeight}</span>
-                      <span>Skala: {gpuDiag.renderScaleActual.toFixed(2)}×</span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span>CPU-Physik: {(telemetry?.physicsMs ?? 0).toFixed(2)} ms</span>
-                      <span>CPU-Render: {gpuDiag.renderCpuMs.toFixed(2)} ms</span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span>
-                        GPU-Zeit: {gpuDiag.renderGpuMs !== null ? `${gpuDiag.renderGpuMs.toFixed(2)} ms` : 'n/a'}
-                      </span>
-                      <span>
-                        Frame: {gpuDiag.frameMs > 0 ? `${gpuDiag.frameMs.toFixed(1)} ms` : 'n/a'}
-                      </span>
-                    </div>
-                    {gpuDiag.gpuMemoryEstimateKb > 0 && (
-                      <div className="flex justify-between text-slate-400">
-                        <span>Draws: {gpuDiag.drawCalls}</span>
-                        <span>RT-VRAM: ~{(gpuDiag.gpuMemoryEstimateKb / 1024).toFixed(1)} MB</span>
-                      </div>
-                    )}
-                    {gpuDiag.fallbackReason && (
-                      <div className="text-amber-300 pt-0.5 leading-tight">
-                        Hinweis: {gpuDiag.fallbackReason}
-                      </div>
-                    )}
-                    <div className="text-slate-500 pt-0.5 leading-tight">
-                      Bewusst nicht integriert: DDGI, VCT, Path Tracing, ReSTIR (Echtzeit-/Rausch-Tradeoff bei 4K/60–120 FPS).
-                    </div>
-                  </div>
-                )}
-              </section>
-
-              <section className="space-y-2">
-                <h3
-                  className="text-xs font-bold uppercase tracking-wider text-slate-400"
-                  style={{ fontFamily: "'Space Grotesk', sans-serif" }}
-                >
-                  Auflösung, Voxel-Welt &amp; Umgebung
-                </h3>
-                <div className="grid grid-cols-5 gap-1">
-                  {GRID_RESOLUTIONS.map((g) => {
-                    const active = config.gridSize === g.size;
-                    return (
                       <button
-                        key={g.size}
                         type="button"
-                        onClick={() => updateConfig({ gridSize: g.size })}
-                        className={`py-1.5 px-1 rounded-lg border text-center transition-all cursor-pointer ${
-                          active
-                            ? 'bg-cyan-500/20 border-cyan-400 text-cyan-200'
-                            : 'bg-slate-900/60 border-slate-800 text-slate-300 hover:border-slate-700'
-                        }`}
+                        onClick={() => setActiveTab('physics')}
+                        title="Interaktives H₂O-Molekül-Mikroskop öffnen"
+                        className="liquid-glass-pill px-2 py-0.5 rounded-full text-[9.5px] font-medium text-cyan-200 cursor-pointer shrink-0"
                       >
-                        <div
-                          className="text-xs font-semibold"
-                          style={{ fontFamily: "'JetBrains Mono', monospace" }}
-                        >
-                          {g.label}
-                        </div>
-                        <div className="text-[9px] text-slate-400">{g.tier}</div>
+                        Mikroskop
                       </button>
-                    );
-                  })}
-                </div>
-
-                {isParticleSolver(config.solverMode) && (
-                  <div className="flex items-center justify-between gap-2 pt-1">
-                    <span className="text-xs text-slate-300">
-                      Fluid-Partikel ({config.solverMode.toUpperCase()}):
-                    </span>
-                    <div className="flex gap-1">
-                      {PARTICLE_COUNTS.map((cnt) => (
-                        <button
-                          key={cnt}
-                          type="button"
-                          onClick={() => updateConfig({ particleCount: cnt })}
-                          className={`px-2 py-1 rounded text-xs border cursor-pointer ${
-                            config.particleCount === cnt
-                              ? 'bg-cyan-500/20 border-cyan-400 text-cyan-200'
-                              : 'bg-slate-900 border-slate-800 text-slate-400'
-                          }`}
-                          style={{ fontFamily: "'JetBrains Mono', monospace" }}
-                        >
-                          {cnt}
-                        </button>
-                      ))}
                     </div>
-                  </div>
-                )}
 
-                <div className="grid grid-cols-2 gap-1.5 pt-1">
-                  {OBSTACLE_OPTIONS.map((o) => {
-                    const active = config.obstacleLayout === o.id;
-                    return (
-                      <button
-                        key={o.id}
-                        type="button"
-                        onClick={() => updateConfig({ obstacleLayout: o.id })}
-                        className={`px-2.5 py-1.5 rounded-lg text-xs border transition-colors cursor-pointer ${
-                          active
-                            ? 'bg-slate-800 border-cyan-400/60 text-white'
-                            : 'bg-slate-900/50 border-slate-800 text-slate-400 hover:text-slate-200'
-                        }`}
-                      >
-                        {o.label}
-                      </button>
-                    );
-                  })}
-                </div>
-
-                <div className="flex flex-wrap gap-x-3 gap-y-1.5 pt-1">
-                  <label className="flex items-center gap-1.5 text-xs text-emerald-300 cursor-pointer font-medium">
-                    <input
-                      type="checkbox"
-                      checked={config.adaptiveCfl}
-                      onChange={(e) =>
-                        updateConfig({ adaptiveCfl: e.target.checked })
-                      }
-                      className="accent-emerald-400 rounded"
-                    />
-                    Adaptives CFL-Substepping
-                  </label>
-                  <label className="flex items-center gap-1.5 text-xs text-cyan-200 cursor-pointer font-medium">
-                    <input
-                      type="checkbox"
-                      checked={config.voxelMode}
-                      onChange={(e) => {
-                        const checked = e.target.checked;
-                        updateConfig({ voxelMode: checked });
-                        if (!checked && toolMode === 'voxel') {
-                          setToolMode('orbit');
-                        }
-                      }}
-                      className="accent-cyan-400 rounded"
-                    />
-                    Dynamische Voxel-Welt
-                  </label>
-                  <label className="flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={config.showGroundwater}
-                      onChange={(e) =>
-                        updateConfig({ showGroundwater: e.target.checked })
-                      }
-                      className="accent-cyan-400 rounded"
-                    />
-                    Grundwasser
-                  </label>
-                  <label className="flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={config.buoyancyEnabled}
-                      onChange={(e) =>
-                        updateConfig({ buoyancyEnabled: e.target.checked })
-                      }
-                      className="accent-cyan-400 rounded"
-                    />
-                    FSI-Körper
-                  </label>
-                  <label className="flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={config.showForceVectors}
-                      onChange={(e) =>
-                        updateConfig({ showForceVectors: e.target.checked })
-                      }
-                      className="accent-cyan-400 rounded"
-                    />
-                    Kraftvektoren
-                  </label>
-                  <label className="flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={Boolean(config.showVelocityField)}
-                      onChange={(e) =>
-                        updateConfig({ showVelocityField: e.target.checked })
-                      }
-                      className="accent-cyan-400 rounded"
-                    />
-                    Strömungsfeld
-                  </label>
-                  <label
-                    className="flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer"
-                    title="Automatischer Damm- und Wandbruch bei kritischem Wasserdruck"
-                  >
-                    <input
-                      type="checkbox"
-                      checked={Boolean(config.destructionEnabled)}
-                      onChange={(e) =>
-                        updateConfig({ destructionEnabled: e.target.checked })
-                      }
-                      className="accent-rose-400 rounded"
-                    />
-                    Hydraulische Zerstörung
-                  </label>
-                </div>
-              </section>
-
-              {/* Eigene Szenarien speichern & laden */}
-              <section className="rounded-xl bg-slate-900/70 border border-slate-800 p-3 space-y-2">
-                <h3
-                  className="text-xs font-bold uppercase tracking-wider text-slate-400"
-                  style={{ fontFamily: "'Space Grotesk', sans-serif" }}
-                >
-                  Eigene Szenarien ({customScenarios.length})
-                </h3>
-                <div className="flex gap-1.5">
-                  <input
-                    type="text"
-                    value={customScenarioName}
-                    onChange={(e) => setCustomScenarioName(e.target.value)}
-                    placeholder="Name für aktuelles Setup…"
-                    className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg text-xs bg-slate-950 border border-slate-700 text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
-                  />
-                  <button
-                    type="button"
-                    onClick={handleSaveCustomScenario}
-                    className="px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-cyan-500/20 text-cyan-200 border border-cyan-500/40 hover:bg-cyan-500/30 transition-colors cursor-pointer shrink-0"
-                  >
-                    + Speichern
-                  </button>
-                </div>
-                {customScenarios.length > 0 && (
-                  <div className="space-y-1 max-h-36 overflow-y-auto">
-                    {customScenarios.map((sc) => (
+                    {/* Direct Molecular Density Slider (700..1400 kg/m³ <-> 23.4..46.8 H₂O/nm³) */}
+                    <div className="space-y-1">
                       <div
-                        key={sc.id}
-                        className="flex items-center justify-between gap-2 p-2 rounded-lg bg-slate-950/70 border border-slate-800/90"
+                        className="flex items-center justify-between text-[10px] tabular-nums"
+                        style={{ fontFamily: "'JetBrains Mono', monospace" }}
                       >
-                        <button
-                          type="button"
-                          onClick={() => void handleLoadCustomScenario(sc)}
-                          className="min-w-0 flex-1 text-left cursor-pointer group"
-                        >
-                          <div className="flex items-center gap-1.5">
-                            <span className="text-xs font-medium text-white group-hover:text-cyan-300 truncate">
-                              {sc.name}
-                            </span>
-                            {sc.heightmapMedia && (
-                              <span className="px-1 py-0.5 rounded text-[8px] font-semibold bg-cyan-500/20 text-cyan-200 border border-cyan-500/35 shrink-0">
-                                3D-Terrain
-                              </span>
-                            )}
-                          </div>
-                          <div className="text-[10px] text-slate-400 truncate">
-                            {sc.description}
-                          </div>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteCustomScenario(sc.id)}
-                          title="Szenario löschen"
-                          className="p-1 rounded text-slate-500 hover:text-rose-300 hover:bg-slate-800 cursor-pointer shrink-0"
-                        >
-                          <Trash2 size={12} />
-                        </button>
+                        <span className="text-cyan-200 font-semibold">
+                          {labMol.phase === 'vapor'
+                            ? `${labMol.moleculesPerNm3.toFixed(3)} H₂O/nm³`
+                            : `${labMol.moleculesPerNm3.toFixed(2)} H₂O/nm³`}
+                        </span>
+                        <span className="text-sky-100/75">
+                          ρ {Math.round(labMol.effectiveMassDensityKgM3)} · n={labMol.refractiveIndexN.toFixed(3)} · ×{labMol.buoyancyLiftRatio.toFixed(2)}
+                        </span>
                       </div>
+                      <input
+                        type="range"
+                        data-testid="lab-molecular-density-slider"
+                        aria-label="Moleküldichte direkt variieren"
+                        min={minN}
+                        max={maxN}
+                        step={0.1}
+                        value={Number(nVal.toFixed(2))}
+                        onChange={(e) => {
+                          const rho = Math.round(
+                            Math.max(
+                              700,
+                              Math.min(1400, numberDensityToMassDensityKgM3(parseFloat(e.target.value))),
+                            ),
+                          );
+                          updateConfig({ waterDensity: rho });
+                        }}
+                        style={{ ['--pct' as string]: `${pctN.toFixed(1)}%` }}
+                        className="liquid-slider w-full"
+                      />
+                      <div className="liquid-glass-inset p-0.5 rounded-xl grid grid-cols-4 gap-0.5">
+                        {[
+                          { label: 'Leicht', rho: 780, sal: 0 },
+                          { label: '4 °C', rho: 1000, sal: 0 },
+                          { label: 'Ozean', rho: 1025, sal: 35 },
+                          { label: 'Sole', rho: 1280, sal: 40 },
+                        ].map((p) => {
+                          const active = Math.abs(config.waterDensity - p.rho) <= 18;
+                          return (
+                            <button
+                              key={p.label}
+                              type="button"
+                              onClick={() => {
+                                updateSystemParams({ salinityPsu: p.sal });
+                                updateConfig({ waterDensity: p.rho });
+                              }}
+                              className={`liquid-glass-chip py-[3px] px-1 rounded-lg text-[10px] font-medium cursor-pointer truncate ${
+                                active ? 'liquid-glass-chip-active' : ''
+                              }`}
+                            >
+                              {p.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {/* Real-Time Hydrodynamic Impact Force ("Wasser-Wucht") */}
+                    <div
+                      data-testid="live-impact-readout"
+                      className="liquid-glass-inset rounded-xl py-1 px-1 grid grid-cols-3 text-center"
+                    >
+                      <div className="px-1">
+                        <div className="text-[9px] text-sky-100/60">Wasser-Wucht</div>
+                        <div
+                          className={`text-[11px] font-bold tabular-nums ${impactColor}`}
+                          style={{ fontFamily: "'JetBrains Mono', monospace" }}
+                        >
+                          {impact ? impact.totalForceKn.toFixed(1) : '0.0'} kN
+                        </div>
+                        <div
+                          className="text-[9px] text-sky-100/65 tabular-nums"
+                          style={{ fontFamily: "'JetBrains Mono', monospace" }}
+                        >
+                          ≈ {impact ? impact.equivalentMassTons.toFixed(2) : '0.00'} t
+                        </div>
+                      </div>
+                      <div className="border-x border-white/[0.08] px-1">
+                        <div className="text-[9px] text-sky-100/60">Stoßdruck</div>
+                        <div
+                          className="text-[11px] font-bold text-white tabular-nums"
+                          style={{ fontFamily: "'JetBrains Mono', monospace" }}
+                        >
+                          {impact ? impact.peakImpactPressureKpa.toFixed(1) : '0.0'} kPa
+                        </div>
+                        <div
+                          className="text-[9px] text-sky-100/65 tabular-nums truncate"
+                          style={{ fontFamily: "'JetBrains Mono', monospace" }}
+                        >
+                          WH +{impact ? Math.round(impact.waterHammerKpa) : 0}
+                        </div>
+                      </div>
+                      <div className="px-1">
+                        <div className="text-[9px] text-sky-100/60">Leistung</div>
+                        <div
+                          className="text-[11px] font-bold text-emerald-200 tabular-nums"
+                          style={{ fontFamily: "'JetBrains Mono', monospace" }}
+                        >
+                          {impact ? impact.hydraulicPowerKw.toFixed(1) : '0.0'} kW
+                        </div>
+                        <div className="text-[9px] text-sky-100/70 truncate">
+                          {impact ? impact.severityLabel : 'Ruhig'}
+                        </div>
+                      </div>
+                    </div>
+                  </section>
+                );
+              })()}
+
+              {/* 2. Solver + Visualisierung — Recessed Optical Troughs */}
+              <section className="liquid-glass-section space-y-1.5">
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-semibold text-white">Solver</span>
+                    <span className="text-[10px] text-sky-200/75 truncate">
+                      {activeSolverDoc?.name.split('–')[1]?.trim() ?? activeSolverDoc?.name}
+                    </span>
+                  </div>
+                  <div className="liquid-glass-inset p-0.5 rounded-xl grid grid-cols-4 gap-0.5">
+                    {SOLVER_DOCS.map((s) => {
+                      const active = config.solverMode === s.id;
+                      return (
+                        <button
+                          key={s.id}
+                          type="button"
+                          title={`${s.name} (${s.classification})`}
+                          onClick={() => updateConfig({ solverMode: s.id })}
+                          className={`liquid-glass-chip py-[3px] px-1 rounded-lg text-[10px] font-bold uppercase text-center cursor-pointer truncate ${
+                            active ? 'liquid-glass-chip-active' : ''
+                          }`}
+                          style={{ fontFamily: "'JetBrains Mono', monospace" }}
+                        >
+                          {s.id === 'gerstner' ? 'Gerst.' : s.id}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-semibold text-white">Ansicht</span>
+                    <span className="text-[10px] text-sky-200/70">Vis. / Mess.</span>
+                  </div>
+                  <div className="liquid-glass-inset p-0.5 rounded-xl grid grid-cols-2 gap-0.5">
+                    {RENDER_OPTIONS.map((r) => {
+                      const active = config.renderMode === r.id;
+                      return (
+                        <button
+                          key={r.id}
+                          type="button"
+                          title={r.label}
+                          onClick={() => updateConfig({ renderMode: r.id })}
+                          className={`liquid-glass-chip px-2 py-[3px] rounded-lg text-[10px] font-medium text-left cursor-pointer truncate ${
+                            active ? 'liquid-glass-chip-active' : ''
+                          }`}
+                        >
+                          {r.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </section>
+
+              {/* 3. Himmel & Gelände — Two Sleek Single-Line Troughs */}
+              <section className="liquid-glass-section space-y-1">
+                <div className="flex items-center gap-2">
+                  <Sun size={12} className="text-amber-300 shrink-0" />
+                  <div className="liquid-glass-inset p-0.5 rounded-xl grid grid-cols-4 gap-0.5 flex-1 min-w-0">
+                    {SKY_PRESET_LIST.map((preset) => {
+                      const active = skyPreset === preset.id;
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          onClick={() => setSkyPreset(preset.id)}
+                          className={`liquid-glass-chip py-[3px] px-1 rounded-lg text-[10px] font-medium cursor-pointer truncate ${
+                            active ? 'liquid-glass-chip-active' : ''
+                          }`}
+                        >
+                          {preset.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <Mountain size={12} className="text-cyan-300 shrink-0" />
+                  <div className="liquid-glass-inset p-0.5 rounded-xl grid grid-cols-3 gap-0.5 flex-1 min-w-0">
+                    {TOPOGRAPHIC_TEMPLATES.map((tpl) => (
+                      <button
+                        key={tpl.id}
+                        type="button"
+                        onClick={() => handleApplyTopographicTemplate(tpl.id)}
+                        title={`${tpl.label}: ${tpl.subtitle} (oder Heightmap direkt ins Becken ziehen)`}
+                        className="liquid-glass-chip py-[3px] px-1.5 rounded-lg text-[10px] font-medium cursor-pointer truncate"
+                      >
+                        {tpl.label.split('-')[0]}
+                      </button>
                     ))}
                   </div>
+                  <button
+                    type="button"
+                    onClick={() => heightmapInputRef.current?.click()}
+                    title="Eigene Heightmap-Datei laden (.png, .jpg, .raw, .pgm)"
+                    aria-label="Heightmap-Datei laden"
+                    className="liquid-glass-pill p-1 rounded-lg text-cyan-200 hover:text-white cursor-pointer shrink-0"
+                  >
+                    <Upload size={12} />
+                  </button>
+                  <input
+                    ref={heightmapInputRef}
+                    type="file"
+                    accept=".png,.jpg,.jpeg,.webp,.raw,.r16,.pgm"
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) void handleImportHeightmapFile(f);
+                      e.target.value = '';
+                    }}
+                  />
+                </div>
+              </section>
+
+              {/* 4. Grafik-Pipeline & HDR Tone Mapping (Compact + Expandable Diagnostics) */}
+              <section className="liquid-glass-section space-y-1">
+                <div className="flex items-center justify-between gap-1.5">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <span className="text-[11px] font-semibold text-white">Grafik</span>
+                    <span
+                      className={`text-[9.5px] font-bold uppercase ${
+                        gpuDiag?.activeBackend === 'webgpu'
+                          ? 'text-emerald-300'
+                          : gpuDiag?.activeBackend === 'webgl2'
+                            ? 'text-cyan-300'
+                            : 'text-amber-300'
+                      }`}
+                      style={{ fontFamily: "'JetBrains Mono', monospace" }}
+                    >
+                      {gpuDiag?.activeBackend ?? '…'}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1">
+                    <div className="liquid-glass-inset p-0.5 rounded-lg flex items-center gap-0.5">
+                      {(
+                        [
+                          { id: 'auto', label: 'Auto' },
+                          { id: 'webgpu', label: 'GPU' },
+                          { id: 'webgl2', label: 'GL2' },
+                        ] as const
+                      ).map((b) => (
+                        <button
+                          key={b.id}
+                          type="button"
+                          title={`Backend: ${b.id.toUpperCase()}`}
+                          onClick={() => updateGraphics({ backendPreference: b.id })}
+                          className={`liquid-glass-chip px-1.5 py-0.5 rounded-md text-[10px] font-semibold cursor-pointer ${
+                            graphics.backendPreference === b.id ? 'liquid-glass-chip-active' : ''
+                          }`}
+                        >
+                          {b.label}
+                        </button>
+                      ))}
+                    </div>
+                    <button
+                      type="button"
+                      aria-expanded={showGpuDetails}
+                      onClick={() => setShowGpuDetails((v) => !v)}
+                      title="GPU-Diagnose & Effekte ein-/ausklappen"
+                      className="p-1 rounded-full text-sky-200/75 hover:text-white hover:bg-white/10 cursor-pointer"
+                    >
+                      <ChevronDown
+                        size={13}
+                        className={`transition-transform ${showGpuDetails ? 'rotate-180' : ''}`}
+                      />
+                    </button>
+                  </div>
+                </div>
+
+                {/* HDR Tone Mapping (AgX / ACES — active in WebGPU & WebGL2) */}
+                {gpuDiag?.activeBackend !== 'cpu2d' && (
+                  <div className="flex items-center justify-between text-[10.5px]">
+                    <span className="text-sky-100/80">Tone Mapping (HDR)</span>
+                    <div className="liquid-glass-inset p-0.5 rounded-lg flex gap-0.5">
+                      {(['agx', 'aces'] as const).map((tm) => (
+                        <button
+                          key={tm}
+                          type="button"
+                          data-testid={`tonemap-${tm}-btn`}
+                          onClick={() => updateGraphics({ toneMapping: tm })}
+                          className={`liquid-glass-chip px-2 py-0.5 rounded-md text-[10px] uppercase font-semibold cursor-pointer ${
+                            graphics.toneMapping === tm ? 'liquid-glass-chip-active' : ''
+                          }`}
+                        >
+                          {tm}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {showGpuDetails && (
+                  <div className="space-y-1.5 pt-1">
+                    {gpuDiag?.activeBackend === 'webgpu' && (
+                      <div className="space-y-1.5">
+                        <SliderField
+                          label="Render-Skala"
+                          value={graphics.renderScale}
+                          min={0.5}
+                          max={2.0}
+                          step={0.1}
+                          unit="×"
+                          onChange={(v) => updateGraphics({ renderScale: v })}
+                        />
+                        <div className="liquid-glass-inset p-1 rounded-xl grid grid-cols-2 gap-0.5 text-[10px]">
+                          {(
+                            [
+                              ['enableSsr', 'SSR Reflexion'],
+                              ['enableGtao', 'GTAO + SSGI'],
+                              ['enablePcss', 'PCSS Schatten'],
+                              ['enableCaustics', 'Caustics'],
+                              ['enableVolumetricFog', 'Vol. Nebel'],
+                              ['enableBloom', 'Bloom (HDR)'],
+                              ['enableTaa', 'TAA Glättung'],
+                              ['adaptiveResolution', 'Adapt. Skala'],
+                            ] as const
+                          ).map(([key, label]) => (
+                            <button
+                              key={key}
+                              type="button"
+                              onClick={() => updateGraphics({ [key]: !graphics[key] })}
+                              className={`liquid-glass-chip px-1.5 py-0.5 rounded-lg text-left cursor-pointer truncate ${
+                                graphics[key] ? 'liquid-glass-chip-active' : 'opacity-70'
+                              }`}
+                            >
+                              {graphics[key] ? '✓ ' : '○ '}
+                              {label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                    {gpuDiag && (
+                      <div
+                        className="liquid-glass-inset p-2 rounded-xl text-[9.5px] space-y-0.5 text-sky-100/80 tabular-nums"
+                        style={{ fontFamily: "'JetBrains Mono', monospace" }}
+                      >
+                        <div className="truncate text-white" title={gpuDiag.adapterName}>
+                          {gpuDiag.adapterName}
+                        </div>
+                        <div className="flex justify-between">
+                          <span>{gpuDiag.renderWidth}×{gpuDiag.renderHeight} ({gpuDiag.renderScaleActual.toFixed(1)}×)</span>
+                          <span>CPU {(telemetry?.physicsMs ?? 0).toFixed(2)}ms · R {gpuDiag.renderCpuMs.toFixed(1)}ms</span>
+                        </div>
+                        {gpuDiag.fallbackReason && (
+                          <div className="text-amber-200 leading-tight">{gpuDiag.fallbackReason}</div>
+                        )}
+                      </div>
+                    )}
+                  </div>
                 )}
               </section>
 
-              {/* Messsonde: Live-Messkurven & CSV-Export */}
-              <section className="rounded-xl bg-slate-900/70 border border-slate-800 p-3 space-y-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-cyan-300">
-                    <Target size={13} />
-                    <span>Messsonde &amp; Live-Kurven</span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => void handleExportProbeCsv()}
-                    disabled={probeHistory.length === 0}
-                    title="Sonden-Zeitreihe (Tiefe, Geschwindigkeit, Druck, Froude) als CSV exportieren"
-                    className="flex items-center gap-1 px-2 py-1 rounded-md text-[10px] font-semibold bg-cyan-500/15 text-cyan-200 border border-cyan-500/35 hover:bg-cyan-500/25 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer transition-colors"
+              {/* 5. Collapsible Accordion: Auflösung, Voxel-Welt & Umgebung */}
+              <section className="liquid-glass-section space-y-2">
+                <button
+                  type="button"
+                  aria-expanded={showAdvancedEnv}
+                  onClick={() => setShowAdvancedEnv((v) => !v)}
+                  className="w-full flex items-center justify-between gap-2 text-left cursor-pointer"
+                >
+                  <span className="text-[11px] font-semibold text-white">
+                    Auflösung, Voxel &amp; Hindernisse
+                  </span>
+                  <span
+                    className="inline-flex items-center gap-1 text-[10px] text-cyan-200/85 tabular-nums"
+                    style={{ fontFamily: "'JetBrains Mono', monospace" }}
                   >
-                    <Download size={11} />
-                    <span>Sonden-CSV ({probeHistory.length})</span>
-                  </button>
-                </div>
-
-                {probeData ? (
-                  <>
-                    <div className="grid grid-cols-3 gap-1.5 text-center">
-                      <div className="rounded-lg bg-slate-950/75 border border-slate-800 px-2 py-1.5">
-                        <div className="text-[9px] text-slate-400">Tiefe h</div>
-                        <div
-                          className="text-xs font-semibold text-cyan-300 tabular-nums"
-                          style={{ fontFamily: "'JetBrains Mono', monospace" }}
-                        >
-                          {probeData.waterDepth.toFixed(2)} m
-                        </div>
-                      </div>
-                      <div className="rounded-lg bg-slate-950/75 border border-slate-800 px-2 py-1.5">
-                        <div className="text-[9px] text-slate-400">Tempo |v|</div>
-                        <div
-                          className="text-xs font-semibold text-amber-300 tabular-nums"
-                          style={{ fontFamily: "'JetBrains Mono', monospace" }}
-                        >
-                          {probeData.velocityMs.toFixed(2)} m/s
-                        </div>
-                      </div>
-                      <div className="rounded-lg bg-slate-950/75 border border-slate-800 px-2 py-1.5">
-                        <div className="text-[9px] text-slate-400">Druck p</div>
-                        <div
-                          className="text-xs font-semibold text-rose-300 tabular-nums"
-                          style={{ fontFamily: "'JetBrains Mono', monospace" }}
-                        >
-                          {probeData.pressureKpa.toFixed(2)} kPa
-                        </div>
-                      </div>
+                    <span>{config.gridSize}²</span>
+                    <ChevronDown
+                      size={13}
+                      className={`transition-transform ${showAdvancedEnv ? 'rotate-180' : ''}`}
+                    />
+                  </span>
+                </button>
+                {showAdvancedEnv && (
+                  <div className="space-y-2 pt-1">
+                    <div className="liquid-glass-inset p-0.5 rounded-xl grid grid-cols-5 gap-0.5">
+                      {GRID_RESOLUTIONS.map((g) => {
+                        const active = config.gridSize === g.size;
+                        return (
+                          <button
+                            key={g.size}
+                            type="button"
+                            onClick={() => updateConfig({ gridSize: g.size })}
+                            className={`liquid-glass-chip py-1 px-0.5 rounded-lg text-center cursor-pointer ${
+                              active ? 'liquid-glass-chip-active' : ''
+                            }`}
+                          >
+                            <div
+                              className="text-[10.5px] font-semibold"
+                              style={{ fontFamily: "'JetBrains Mono', monospace" }}
+                            >
+                              {g.label}
+                            </div>
+                          </button>
+                        );
+                      })}
                     </div>
 
-                    {probeHistory.length > 2 && (() => {
-                      const w = 320;
-                      const h = 58;
+                    {isParticleSolver(config.solverMode) && (
+                      <div className="flex items-center justify-between gap-1.5">
+                        <span className="text-[10.5px] text-sky-100/80">
+                          Partikel ({config.solverMode.toUpperCase()}):
+                        </span>
+                        <div className="liquid-glass-inset p-0.5 rounded-lg flex gap-0.5">
+                          {PARTICLE_COUNTS.map((cnt) => (
+                            <button
+                              key={cnt}
+                              type="button"
+                              onClick={() => updateConfig({ particleCount: cnt })}
+                              className={`liquid-glass-chip px-1.5 py-0.5 rounded-md text-[10px] cursor-pointer ${
+                                config.particleCount === cnt ? 'liquid-glass-chip-active font-semibold' : ''
+                              }`}
+                              style={{ fontFamily: "'JetBrains Mono', monospace" }}
+                            >
+                              {cnt}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="liquid-glass-inset p-1 rounded-xl grid grid-cols-2 gap-0.5">
+                      {OBSTACLE_OPTIONS.map((o) => {
+                        const active = config.obstacleLayout === o.id;
+                        return (
+                          <button
+                            key={o.id}
+                            type="button"
+                            onClick={() => updateConfig({ obstacleLayout: o.id })}
+                            className={`liquid-glass-chip px-2 py-1 rounded-lg text-[10.5px] font-medium cursor-pointer truncate ${
+                              active ? 'liquid-glass-chip-active' : ''
+                            }`}
+                          >
+                            {o.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-x-2 gap-y-1 pt-0.5 text-[10.5px]">
+                      <label className="flex items-center gap-1.5 text-emerald-200 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={config.adaptiveCfl}
+                          onChange={(e) => updateConfig({ adaptiveCfl: e.target.checked })}
+                          className="accent-emerald-400 rounded"
+                        />
+                        Adaptives CFL
+                      </label>
+                      <label className="flex items-center gap-1.5 text-cyan-200 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={config.voxelMode}
+                          onChange={(e) => {
+                            const checked = e.target.checked;
+                            updateConfig({ voxelMode: checked });
+                            if (!checked && toolMode === 'voxel') setToolMode('orbit');
+                          }}
+                          className="accent-cyan-400 rounded"
+                        />
+                        Voxel-Welt
+                      </label>
+                      <label className="flex items-center gap-1.5 text-sky-100/85 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={config.showGroundwater}
+                          onChange={(e) => updateConfig({ showGroundwater: e.target.checked })}
+                          className="accent-cyan-400 rounded"
+                        />
+                        Grundwasser
+                      </label>
+                      <label className="flex items-center gap-1.5 text-sky-100/85 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={config.buoyancyEnabled}
+                          onChange={(e) => updateConfig({ buoyancyEnabled: e.target.checked })}
+                          className="accent-cyan-400 rounded"
+                        />
+                        FSI-Körper
+                      </label>
+                      <label className="flex items-center gap-1.5 text-sky-100/85 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={config.showForceVectors}
+                          onChange={(e) => updateConfig({ showForceVectors: e.target.checked })}
+                          className="accent-cyan-400 rounded"
+                        />
+                        Kraftvektoren
+                      </label>
+                      <label className="flex items-center gap-1.5 text-sky-100/85 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(config.showVelocityField)}
+                          onChange={(e) => updateConfig({ showVelocityField: e.target.checked })}
+                          className="accent-cyan-400 rounded"
+                        />
+                        Strömungsfeld
+                      </label>
+                      <label className="flex items-center gap-1.5 text-rose-200 cursor-pointer col-span-2">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(config.destructionEnabled)}
+                          onChange={(e) => updateConfig({ destructionEnabled: e.target.checked })}
+                          className="accent-rose-400 rounded"
+                        />
+                        Hydraulische Zerstörung (Dammbruch)
+                      </label>
+                    </div>
+                  </div>
+                )}
+              </section>
+
+              {/* 6. Collapsible Accordion: Eigene Szenarien */}
+              <section className="liquid-glass-section space-y-2">
+                <button
+                  type="button"
+                  aria-expanded={showCustomScenarios}
+                  onClick={() => setShowCustomScenarios((v) => !v)}
+                  className="w-full flex items-center justify-between gap-2 text-left cursor-pointer"
+                >
+                  <span className="text-[11px] font-semibold text-white">
+                    Eigene Szenarien
+                  </span>
+                  <span className="inline-flex items-center gap-1 text-[10px] text-sky-200/75 tabular-nums">
+                    <span>{customScenarios.length}</span>
+                    <ChevronDown
+                      size={13}
+                      className={`transition-transform ${showCustomScenarios ? 'rotate-180' : ''}`}
+                    />
+                  </span>
+                </button>
+                {showCustomScenarios && (
+                  <div className="space-y-1.5 pt-1">
+                    <div className="flex gap-1.5">
+                      <input
+                        type="text"
+                        value={customScenarioName}
+                        onChange={(e) => setCustomScenarioName(e.target.value)}
+                        placeholder="Setup benennen…"
+                        className="liquid-glass-inset flex-1 min-w-0 px-2.5 py-1 rounded-lg text-[11px] text-white placeholder:text-sky-200/45 focus:outline-none focus:border-cyan-300/60"
+                      />
+                      <button
+                        type="button"
+                        onClick={handleSaveCustomScenario}
+                        className="liquid-btn liquid-btn-primary px-2.5 py-1 rounded-lg text-[11px] font-semibold cursor-pointer shrink-0"
+                      >
+                        + Neu
+                      </button>
+                    </div>
+                    {customScenarios.length > 0 && (
+                      <div className="space-y-1 max-h-32 overflow-y-auto">
+                        {customScenarios.map((sc) => (
+                          <div
+                            key={sc.id}
+                            className="liquid-glass-inset flex items-center justify-between gap-1.5 px-2.5 py-1.5 rounded-lg"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => void handleLoadCustomScenario(sc)}
+                              className="min-w-0 flex-1 text-left cursor-pointer group"
+                            >
+                              <div className="text-[11px] font-medium text-white group-hover:text-cyan-200 truncate">
+                                {sc.name}
+                              </div>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteCustomScenario(sc.id)}
+                              title="Szenario löschen"
+                              className="p-0.5 rounded text-sky-200/60 hover:text-rose-300 cursor-pointer shrink-0"
+                            >
+                              <Trash2 size={11} />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </section>
+
+              {/* 7. Collapsible Compact Messsonde (Live KPI strip inline + expandable sparkline) */}
+              <section className="liquid-glass-section space-y-2">
+                <button
+                  type="button"
+                  aria-expanded={showProbeDrawer}
+                  onClick={() => setShowProbeDrawer((v) => !v)}
+                  className="w-full flex items-center justify-between gap-1.5 text-left cursor-pointer"
+                >
+                  <span className="flex items-center gap-1.5 text-[11px] font-semibold text-white shrink-0">
+                    <Target size={11} className="text-cyan-300" />
+                    <span>Sonde</span>
+                  </span>
+                  <span
+                    className="flex items-center gap-1.5 text-[10px] tabular-nums truncate"
+                    style={{ fontFamily: "'JetBrains Mono', monospace" }}
+                  >
+                    {probeData ? (
+                      <>
+                        <span className="text-cyan-200">{probeData.waterDepth.toFixed(2)}m</span>
+                        <span className="text-sky-200/35">·</span>
+                        <span className="text-amber-200">{probeData.velocityMs.toFixed(1)}m/s</span>
+                        <span className="text-sky-200/35">·</span>
+                        <span className="text-rose-200">{probeData.pressureKpa.toFixed(1)}kPa</span>
+                      </>
+                    ) : (
+                      <span className="text-sky-200/60">inaktiv</span>
+                    )}
+                    <ChevronDown
+                      size={13}
+                      className={`text-sky-200/75 transition-transform shrink-0 ${showProbeDrawer ? 'rotate-180' : ''}`}
+                    />
+                  </span>
+                </button>
+
+                {showProbeDrawer && (
+                  <div className="space-y-1.5 pt-1">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[10px] text-sky-100/70">
+                        Live-Zeitreihe ({probeHistory.length} Pkt.)
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void handleExportProbeCsv()}
+                        disabled={probeHistory.length === 0}
+                        className="liquid-glass-pill inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold disabled:opacity-40 cursor-pointer"
+                      >
+                        <Download size={10} />
+                        <span>CSV</span>
+                      </button>
+                    </div>
+                    {probeData && probeHistory.length > 2 ? (() => {
+                      const w = 300;
+                      const h = 48;
                       const maxDepth = Math.max(0.5, ...probeHistory.map((p) => p.depth));
                       const maxSpeed = Math.max(0.5, ...probeHistory.map((p) => p.speed));
                       const maxPress = Math.max(2, ...probeHistory.map((p) => p.pressureKpa));
@@ -2033,10 +2726,10 @@ export function App() {
                           })
                           .join(' ');
                       return (
-                        <div className="rounded-lg bg-slate-950/80 border border-slate-800/90 p-2">
+                        <div className="liquid-glass-inset rounded-xl p-1.5">
                           <svg
                             viewBox={`0 0 ${w} ${h}`}
-                            className="w-full h-14 overflow-visible"
+                            className="w-full h-11 overflow-visible"
                             preserveAspectRatio="none"
                           >
                             <path
@@ -2049,7 +2742,7 @@ export function App() {
                               d={toPath(probeHistory.map((p) => p.speed), maxSpeed)}
                               fill="none"
                               stroke="#fbbf24"
-                              strokeWidth="1.5"
+                              strokeWidth="1.4"
                               strokeDasharray="3 2"
                             />
                             <path
@@ -2059,7 +2752,7 @@ export function App() {
                               strokeWidth="1.4"
                             />
                           </svg>
-                          <div className="flex items-center justify-between text-[9px] text-slate-400 mt-1">
+                          <div className="flex items-center justify-between text-[9px] text-sky-100/70 mt-0.5">
                             <span className="text-cyan-300">─ Tiefe</span>
                             <span className="text-amber-300">┄ Tempo</span>
                             <span className="text-rose-300">─ Druck</span>
@@ -2069,16 +2762,17 @@ export function App() {
                           </div>
                         </div>
                       );
-                    })()}
-                  </>
-                ) : (
-                  <p className="text-[11px] text-slate-400">
-                    Klicke mit dem Werkzeug „Sonde“ ins 3D-Becken, um lokale Messkurven aufzuzeichnen.
-                  </p>
+                    })() : (
+                      <p className="text-[10.5px] text-sky-100/65">
+                        Mit dem Werkzeug „Sonde“ ins 3D-Becken klicken, um Messkurven aufzuzeichnen.
+                      </p>
+                    )}
+                  </div>
                 )}
               </section>
             </>
-          )}
+            );
+          })()}
 
           {/* TAB 2: KI-LAB (LOKALE BROWSER-KI) */}
           {activeTab === 'ai' && (
@@ -2097,10 +2791,18 @@ export function App() {
           {/* TAB 3: PHYSIK */}
           {activeTab === 'physics' && (
             <>
-              <section className="rounded-xl bg-slate-900/70 border border-slate-800 p-3 space-y-3">
-                <div className="flex items-center gap-1.5 text-xs font-bold text-cyan-300">
-                  <Wind size={14} />
-                  <span>Strömungsmechanik, Oberflächenspannung &amp; Kapillarität</span>
+              <MolecularDensityInspector
+                config={config}
+                systemParams={systemParams}
+                telemetry={telemetry}
+                onUpdateConfig={updateConfig}
+                onUpdateSystemParams={updateSystemParams}
+              />
+
+              <section className="liquid-glass-section space-y-2">
+                <div className="flex items-center gap-1.5 text-[11px] font-semibold text-cyan-200">
+                  <Wind size={13} />
+                  <span>Strömung, Spannung &amp; Kapillarität</span>
                 </div>
                 <SliderField
                   label="Gravitation (g)"
@@ -2156,10 +2858,10 @@ export function App() {
                 />
               </section>
 
-              <section className="rounded-xl bg-slate-900/70 border border-slate-800 p-3 space-y-3">
-                <div className="flex items-center gap-1.5 text-xs font-bold text-amber-300">
-                  <Mountain size={14} />
-                  <span>Erosion, Versickerung &amp; Grundwasser (Darcy)</span>
+              <section className="liquid-glass-section space-y-2">
+                <div className="flex items-center gap-1.5 text-[11px] font-semibold text-amber-200">
+                  <Mountain size={13} />
+                  <span>Erosion, Versickerung &amp; Grundwasser</span>
                 </div>
                 <SliderField
                   label="Boden-Durchlässigkeit (K_s)"
@@ -2196,10 +2898,10 @@ export function App() {
                 />
               </section>
 
-              <section className="rounded-xl bg-slate-900/70 border border-slate-800 p-3 space-y-3">
-                <div className="flex items-center gap-1.5 text-xs font-bold text-emerald-300">
-                  <Anchor size={14} />
-                  <span>Festkörper-Flüssigkeits-Interaktion (Auftrieb)</span>
+              <section className="liquid-glass-section space-y-2">
+                <div className="flex items-center gap-1.5 text-[11px] font-semibold text-emerald-200">
+                  <Anchor size={13} />
+                  <span>Auftrieb &amp; Dichte</span>
                 </div>
                 <SliderField
                   label="Wasserdichte (ρ)"
@@ -2221,10 +2923,10 @@ export function App() {
                 />
               </section>
 
-              <section className="rounded-xl bg-slate-900/70 border border-slate-800 p-3 space-y-3">
-                <div className="flex items-center gap-1.5 text-xs font-bold text-sky-300">
-                  <Thermometer size={14} />
-                  <span>Thermodynamik &amp; Mehrphasen (Eis / Flüssig / Dampf)</span>
+              <section className="liquid-glass-section space-y-2">
+                <div className="flex items-center gap-1.5 text-[11px] font-semibold text-sky-200">
+                  <Thermometer size={13} />
+                  <span>Thermodynamik (Eis / Flüssig / Dampf)</span>
                 </div>
                 <SliderField
                   label="Temperatur"
@@ -2235,27 +2937,33 @@ export function App() {
                   unit="°C"
                   onChange={(v) => updateConfig({ temperatureC: v })}
                 />
-                <div className="grid grid-cols-3 gap-1.5">
+                <div className="liquid-glass-inset p-0.5 rounded-xl grid grid-cols-3 gap-0.5">
                   <button
                     type="button"
                     onClick={() => updateConfig({ temperatureC: -12 })}
-                    className="py-1.5 px-2 rounded-lg bg-sky-500/15 border border-sky-400/30 text-[11px] text-sky-200 flex items-center justify-center gap-1 cursor-pointer"
+                    className={`liquid-glass-chip py-1 px-1.5 rounded-lg text-[10.5px] flex items-center justify-center gap-1 cursor-pointer ${
+                      phaseLabel === 'Eis' ? 'liquid-glass-chip-active' : ''
+                    }`}
                   >
-                    <Snowflake size={12} /> −12 °C
+                    <Snowflake size={11} /> −12 °C
                   </button>
                   <button
                     type="button"
                     onClick={() => updateConfig({ temperatureC: 20 })}
-                    className="py-1.5 px-2 rounded-lg bg-cyan-500/15 border border-cyan-400/30 text-[11px] text-cyan-200 flex items-center justify-center gap-1 cursor-pointer"
+                    className={`liquid-glass-chip py-1 px-1.5 rounded-lg text-[10.5px] flex items-center justify-center gap-1 cursor-pointer ${
+                      phaseLabel === 'Flüssig' ? 'liquid-glass-chip-active' : ''
+                    }`}
                   >
-                    <Droplets size={12} /> 20 °C
+                    <Droplets size={11} /> 20 °C
                   </button>
                   <button
                     type="button"
                     onClick={() => updateConfig({ temperatureC: 108 })}
-                    className="py-1.5 px-2 rounded-lg bg-amber-500/15 border border-amber-400/30 text-[11px] text-amber-200 flex items-center justify-center gap-1 cursor-pointer"
+                    className={`liquid-glass-chip py-1 px-1.5 rounded-lg text-[10.5px] flex items-center justify-center gap-1 cursor-pointer ${
+                      phaseLabel === 'Dampf' ? 'liquid-glass-chip-active' : ''
+                    }`}
                   >
-                    <Flame size={12} /> 108 °C
+                    <Flame size={11} /> 108 °C
                   </button>
                 </div>
               </section>
@@ -2277,7 +2985,7 @@ export function App() {
           {activeTab === 'verification' && (
             <>
               {/* Reproducible Scientific Validation Suite (count derived from suite) */}
-              <section className="rounded-xl bg-slate-900/90 border border-cyan-500/35 p-3 space-y-2.5">
+              <section className="liquid-glass-section space-y-2">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-1.5 text-xs font-bold text-cyan-300">
                     <ShieldCheck size={14} />
@@ -2352,8 +3060,11 @@ export function App() {
                 )}
               </section>
 
+              {/* Interactive HydroWitness Analytical & Research Suites (R0.2b-R0.5c) */}
+              <HydroWitnessPanel onToast={showToast} />
+
               {/* Conservation & Stability */}
-              <section className="rounded-xl bg-slate-900/85 border border-emerald-500/30 p-3 space-y-2">
+              <section className="liquid-glass-section space-y-2">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-1.5 text-xs font-bold text-emerald-300">
                     <ShieldCheck size={14} />
@@ -2446,7 +3157,7 @@ export function App() {
               </section>
 
               {/* Analytical Reference Values */}
-              <section className="rounded-xl bg-slate-900/80 border border-sky-500/30 p-3 space-y-2">
+              <section className="liquid-glass-section space-y-2">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-1.5 text-xs font-bold text-sky-300">
                     <Activity size={14} />
@@ -2490,7 +3201,7 @@ export function App() {
               </section>
 
               {/* Voxel Compression, Streaming & Adaptive Cells */}
-              <section className="rounded-xl bg-slate-900/80 border border-slate-800 p-3 space-y-2">
+              <section className="liquid-glass-section space-y-2">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-1.5 text-xs font-bold text-cyan-300">
                     <Box size={14} />
@@ -2540,7 +3251,7 @@ export function App() {
               </section>
 
               {/* Local 3D Sensor Probe */}
-              <section className="rounded-xl bg-slate-900/80 border border-cyan-500/30 p-3 space-y-1.5">
+              <section className="liquid-glass-section space-y-1.5">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-1.5 text-xs font-bold text-cyan-300">
                     <Target size={14} />
@@ -2623,7 +3334,7 @@ export function App() {
           {/* TAB 4: BENCHMARK & EXPORTE */}
           {activeTab === 'benchmark' && (
             <>
-              <section className="rounded-xl bg-slate-900/80 border border-slate-800 p-3 space-y-3">
+              <section className="liquid-glass-section space-y-2.5">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-1.5 text-xs font-bold text-cyan-300">
                     <Cpu size={14} />
@@ -2727,7 +3438,7 @@ export function App() {
 
               {/* FESCH Research Study Results (10k..100M, Fragmentation Regimes, 10m/6h/7d) */}
               {feschReport && (
-                <section className="rounded-xl bg-slate-900/90 border border-amber-500/35 p-3 space-y-2.5">
+                <section className="liquid-glass-section space-y-2">
                   <div className="flex items-center justify-between">
                     <div className="flex items-center gap-1.5 text-xs font-bold text-amber-300">
                       <Activity size={14} />
@@ -2842,7 +3553,7 @@ export function App() {
 
               {/* Empirical Hardware Limits, Lossless Compression & Persistent 4096-Chunk World */}
               {scalingReport && (
-                <section className="rounded-xl bg-slate-900/90 border border-indigo-500/35 p-3 space-y-2.5">
+                <section className="liquid-glass-section space-y-2">
                   <div className="flex items-center justify-between">
                     <div className="flex items-center gap-1.5 text-xs font-bold text-indigo-300">
                       <Layers size={14} />
@@ -3035,7 +3746,7 @@ export function App() {
               <section className="space-y-2">
                 <h3
                   className="text-xs font-bold uppercase tracking-wider text-slate-400"
-                  style={{ fontFamily: "'Space Grotesk', sans-serif" }}
+                  style={{ fontFamily: "'Plus Jakarta Sans', sans-serif" }}
                 >
                   Gemessene Läufe ({benchmarks.length})
                 </h3>
@@ -3050,7 +3761,7 @@ export function App() {
                     {benchmarks.map((b) => (
                       <div
                         key={b.id}
-                        className="rounded-xl bg-slate-900/80 border border-slate-800 p-2.5 space-y-1.5"
+                        className="liquid-glass-inset rounded-xl p-2.5 space-y-1.5"
                       >
                         <div className="flex items-center justify-between gap-2">
                           <div className="min-w-0">
@@ -3145,7 +3856,7 @@ export function App() {
               </section>
 
               {/* Structured Exports */}
-              <section className="rounded-xl bg-slate-900/80 border border-slate-800 p-3 space-y-2">
+              <section className="liquid-glass-section space-y-2">
                 <div className="flex items-center gap-1.5 text-xs font-bold text-slate-200">
                   <Download size={14} className="text-cyan-400" />
                   <span>Forschungs- &amp; Engine-Exporte</span>
@@ -3181,7 +3892,7 @@ export function App() {
                     className="flex items-center justify-center gap-1.5 py-2 px-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-100 cursor-pointer"
                   >
                     <Code2 size={13} className="text-sky-400" />
-                    Engine (.txt)
+                    Game-Engine
                   </button>
                 </div>
 

@@ -1,5 +1,11 @@
 import { EXPERIMENT_PRESETS } from '../constants';
 import { ParticleFluidSolver } from './particleSolvers';
+import { WasmSweSlab } from './wasmSweKernel';
+import {
+  computeGridHydrodynamicImpact,
+  computePointHydrodynamicImpact,
+} from './hydrodynamicImpact';
+import { computeMolecularDensityState } from './molecularDensity';
 import type {
   AnalyticalReference,
   ConservationMetrics,
@@ -59,6 +65,11 @@ export type ObstacleBox = {
   stress?: number;
   destroyed?: boolean;
 };
+
+export function getObstacleCrestY(box: ObstacleBox): number {
+  const yBase = box.yBase !== undefined ? box.yBase : -0.1;
+  return yBase + box.height;
+}
 
 export type DebrisChunk = {
   x: number;
@@ -133,22 +144,29 @@ export class WaterEngine {
   public tiltX = 0;
   public tiltZ = 0;
 
-  public terrain: Float32Array;
-  public initialTerrain: Float32Array;
-  public water: Float32Array;
-  public groundwater: Float32Array;
-  public groundwaterTmp: Float32Array;
-  public fluxL: Float32Array;
-  public fluxR: Float32Array;
-  public fluxT: Float32Array;
-  public fluxB: Float32Array;
-  public velX: Float32Array;
-  public velZ: Float32Array;
-  public vorticity: Float32Array;
-  public sediment: Float32Array;
-  public sedimentTmp: Float32Array;
-  public ice: Float32Array;
-  public obstacle: Uint8Array;
+  private wasmSlab!: WasmSweSlab;
+  public terrain!: Float32Array;
+  public initialTerrain!: Float32Array;
+  public water!: Float32Array;
+  public groundwater!: Float32Array;
+  public groundwaterTmp!: Float32Array;
+  public fluxL!: Float32Array;
+  public fluxR!: Float32Array;
+  public fluxT!: Float32Array;
+  public fluxB!: Float32Array;
+  public velX!: Float32Array;
+  public velZ!: Float32Array;
+  public vorticity!: Float32Array;
+  public sediment!: Float32Array;
+  public sedimentTmp!: Float32Array;
+  public ice!: Float32Array;
+  public obstacle!: Uint8Array;
+  public obstacleTop!: Float32Array;
+  private effBed!: Float32Array;
+  private eta!: Float32Array;
+  private hasObstacles = false;
+  private hasSediment = false;
+  private cflGuardFactor = 1.0;
 
   // Dynamic 3D Voxel World with bidirectional material states
   public voxels: Uint8Array;
@@ -175,29 +193,43 @@ export class WaterEngine {
   private lastDt = 1 / 60;
   private destructionAccumSec = 0;
   private voxelAccumSec = 0;
+  private erosionAccumSec = 0;
+  private erosionPhase = 0;
+  private erosionStageDt = 0;
+  private gwAccumSec = 0;
+
+  private allocateGridSlab(n: number): void {
+    const len = n * n;
+    const slab = new WasmSweSlab(n);
+    this.wasmSlab = slab;
+    this.terrain = slab.terrain;
+    this.initialTerrain = new Float32Array(len);
+    this.water = slab.water;
+    this.groundwater = slab.groundwater;
+    this.groundwaterTmp = new Float32Array(0);
+    // fluxR & fluxB alias the signed Arakawa-C face-flux views (qx, qz) directly inside WASM linear memory
+    this.fluxL = new Float32Array(len);
+    this.fluxR = slab.qx;
+    this.fluxT = new Float32Array(len);
+    this.fluxB = slab.qz;
+    this.velX = slab.velX;
+    this.velZ = slab.velZ;
+    this.vorticity = slab.vorticity;
+    this.sediment = slab.sediment;
+    this.sedimentTmp = slab.sedimentTmp;
+    this.ice = slab.ice;
+    this.obstacle = slab.obstacle;
+    this.obstacleTop = slab.obstacleTop;
+    this.effBed = slab.effBed;
+    this.eta = slab.eta;
+  }
 
   constructor(config: SimulationConfig) {
     this.n = config.gridSize;
     this.dx = WORLD_SIZE / (this.n - 1);
     this.rng = mulberry32(config.seed);
 
-    const len = this.n * this.n;
-    this.terrain = new Float32Array(len);
-    this.initialTerrain = new Float32Array(len);
-    this.water = new Float32Array(len);
-    this.groundwater = new Float32Array(len);
-    this.groundwaterTmp = new Float32Array(len);
-    this.fluxL = new Float32Array(len);
-    this.fluxR = new Float32Array(len);
-    this.fluxT = new Float32Array(len);
-    this.fluxB = new Float32Array(len);
-    this.velX = new Float32Array(len);
-    this.velZ = new Float32Array(len);
-    this.vorticity = new Float32Array(len);
-    this.sediment = new Float32Array(len);
-    this.sedimentTmp = new Float32Array(len);
-    this.ice = new Float32Array(len);
-    this.obstacle = new Uint8Array(len);
+    this.allocateGridSlab(this.n);
 
     this.voxels = new Uint8Array(VOXEL_COUNT);
     this.prevVoxels = new Uint8Array(VOXEL_COUNT);
@@ -220,23 +252,7 @@ export class WaterEngine {
     if (this.n !== config.gridSize) {
       this.n = config.gridSize;
       this.dx = WORLD_SIZE / (this.n - 1);
-      const len = this.n * this.n;
-      this.terrain = new Float32Array(len);
-      this.initialTerrain = new Float32Array(len);
-      this.water = new Float32Array(len);
-      this.groundwater = new Float32Array(len);
-      this.groundwaterTmp = new Float32Array(len);
-      this.fluxL = new Float32Array(len);
-      this.fluxR = new Float32Array(len);
-      this.fluxT = new Float32Array(len);
-      this.fluxB = new Float32Array(len);
-      this.velX = new Float32Array(len);
-      this.velZ = new Float32Array(len);
-      this.vorticity = new Float32Array(len);
-      this.sediment = new Float32Array(len);
-      this.sedimentTmp = new Float32Array(len);
-      this.ice = new Float32Array(len);
-      this.obstacle = new Uint8Array(len);
+      this.allocateGridSlab(this.n);
     }
 
     if (this.particleSolver.count !== config.particleCount) {
@@ -253,8 +269,14 @@ export class WaterEngine {
     this.firstNonFinite = null;
     this.destructionAccumSec = 0;
     this.voxelAccumSec = 0;
+    this.erosionAccumSec = 0;
+    this.erosionPhase = 0;
+    this.erosionStageDt = 0;
+    this.gwAccumSec = 0;
     this.stepCount = 0;
     this.lastSubstepsUsed = 1;
+    this.hasSediment = false;
+    this.cflGuardFactor = 1.0;
     this.rng = mulberry32(config.seed);
     this.fluxL.fill(0);
     this.fluxR.fill(0);
@@ -347,6 +369,23 @@ export class WaterEngine {
     this.initialMassKg = this.computeTotalMassKg(config);
   }
 
+  public getDamBreakReference(): { xDam: number; h0: number; elapsedSec: number } {
+    return {
+      xDam: -0.18 * (WORLD_SIZE * 0.5),
+      h0: Math.max(0.25, this.initialDamHeight),
+      elapsedSec: this.time,
+    };
+  }
+
+  public getEffectiveBed(idx: number): number {
+    if (this.obstacle[idx]) {
+      const top = this.obstacleTop[idx];
+      const b = this.terrain[idx];
+      return top > b ? top : b;
+    }
+    return this.terrain[idx];
+  }
+
   public sampleTerrainHeight(worldX: number, worldZ: number): number {
     const idx = this.worldToIndex(worldX, worldZ);
     return this.terrain[idx];
@@ -354,6 +393,7 @@ export class WaterEngine {
 
   public applyObstacles(layout: ObstacleLayout): void {
     this.obstacle.fill(0);
+    this.obstacleTop.fill(0);
     this.obstacleBoxes = [];
     const n = this.n;
 
@@ -371,37 +411,37 @@ export class WaterEngine {
       );
     } else if (layout === 'dam') {
       this.obstacleBoxes.push(
-        { x: -0.6, z: -2.8, width: 0.55, depth: 3.4, height: 1.9, kind: 'concrete', blocksFlow: true },
-        { x: -0.6, z: 2.8, width: 0.55, depth: 3.4, height: 1.9, kind: 'concrete', blocksFlow: true },
+        { x: -0.6, z: -2.8, width: 0.55, depth: 3.4, height: 1.55, kind: 'concrete', blocksFlow: true },
+        { x: -0.6, z: 2.8, width: 0.55, depth: 3.4, height: 1.55, kind: 'concrete', blocksFlow: true },
       );
     } else if (layout === 'sluice') {
       // Hydraulic Sluice & Venturi Weir Canal
       this.obstacleBoxes.push(
-        { x: -1.8, z: -2.8, width: 3.2, depth: 0.5, height: 1.75, kind: 'concrete', blocksFlow: true },
-        { x: -1.8, z: 2.8, width: 3.2, depth: 0.5, height: 1.75, kind: 'concrete', blocksFlow: true },
-        { x: 0.2, z: -3.2, width: 0.55, depth: 3.6, height: 1.95, kind: 'concrete', blocksFlow: true },
-        { x: 0.2, z: 3.2, width: 0.55, depth: 3.6, height: 1.95, kind: 'concrete', blocksFlow: true },
+        { x: -1.8, z: -2.8, width: 3.2, depth: 0.5, height: 1.45, kind: 'concrete', blocksFlow: true },
+        { x: -1.8, z: 2.8, width: 3.2, depth: 0.5, height: 1.45, kind: 'concrete', blocksFlow: true },
+        { x: 0.2, z: -3.2, width: 0.55, depth: 3.6, height: 1.62, kind: 'concrete', blocksFlow: true },
+        { x: 0.2, z: 3.2, width: 0.55, depth: 3.6, height: 1.62, kind: 'concrete', blocksFlow: true },
         // Elevated steel sluice gate gantry beam over the narrow spillway
-        { x: 0.2, z: 0.0, width: 0.48, depth: 3.2, yBase: 1.52, height: 0.36, kind: 'steel_gate', blocksFlow: false },
+        { x: 0.2, z: 0.0, width: 0.48, depth: 3.2, yBase: 1.52, height: 0.32, kind: 'steel_gate', blocksFlow: false },
       );
     } else if (layout === 'harbor') {
       // Coastal Harbor Breakwater & Protected Inner Basin
       this.obstacleBoxes.push(
-        { x: -0.8, z: -2.0, width: 0.65, depth: 5.8, height: 1.75, kind: 'concrete', blocksFlow: true },
-        { x: 1.5, z: 0.85, width: 4.2, depth: 0.65, height: 1.75, kind: 'concrete', blocksFlow: true },
-        { x: 2.2, z: -2.2, width: 0.65, depth: 2.2, height: 1.65, kind: 'bridge_pier', blocksFlow: true },
+        { x: -0.8, z: -2.0, width: 0.65, depth: 5.8, height: 1.4, kind: 'concrete', blocksFlow: true },
+        { x: 1.5, z: 0.85, width: 4.2, depth: 0.65, height: 1.4, kind: 'concrete', blocksFlow: true },
+        { x: 2.2, z: -2.2, width: 0.65, depth: 2.2, height: 1.35, kind: 'bridge_pier', blocksFlow: true },
       );
     } else if (layout === 'pillars') {
       this.obstacleBoxes.push(
-        { x: -1.4, z: -1.3, width: 0.75, depth: 0.75, height: 1.8, kind: 'bridge_pier', blocksFlow: true },
-        { x: -1.4, z: 1.3, width: 0.75, depth: 0.75, height: 1.8, kind: 'bridge_pier', blocksFlow: true },
-        { x: 1.5, z: 0.0, width: 0.85, depth: 0.85, height: 1.8, kind: 'bridge_pier', blocksFlow: true },
+        { x: -1.4, z: -1.3, width: 0.75, depth: 0.75, height: 1.45, kind: 'bridge_pier', blocksFlow: true },
+        { x: -1.4, z: 1.3, width: 0.75, depth: 0.75, height: 1.45, kind: 'bridge_pier', blocksFlow: true },
+        { x: 1.5, z: 0.0, width: 0.85, depth: 0.85, height: 1.45, kind: 'bridge_pier', blocksFlow: true },
       );
     } else if (layout === 'channel') {
       this.obstacleBoxes.push(
-        { x: -1.2, z: -1.6, width: 0.65, depth: 1.3, height: 1.8, kind: 'concrete', blocksFlow: true },
-        { x: 0.4, z: 1.2, width: 0.65, depth: 1.4, height: 1.8, kind: 'concrete', blocksFlow: true },
-        { x: 2.0, z: -1.1, width: 0.65, depth: 1.3, height: 1.8, kind: 'concrete', blocksFlow: true },
+        { x: -1.2, z: -1.6, width: 0.65, depth: 1.3, height: 1.4, kind: 'concrete', blocksFlow: true },
+        { x: 0.4, z: 1.2, width: 0.65, depth: 1.4, height: 1.4, kind: 'concrete', blocksFlow: true },
+        { x: 2.0, z: -1.1, width: 0.65, depth: 1.3, height: 1.4, kind: 'concrete', blocksFlow: true },
       );
     }
 
@@ -411,6 +451,7 @@ export class WaterEngine {
       const maxX = box.x + box.width * 0.5;
       const minZ = box.z - box.depth * 0.5;
       const maxZ = box.z + box.depth * 0.5;
+      const crestY = getObstacleCrestY(box);
 
       for (let z = 0; z < n; z++) {
         const wz = (z / (n - 1) - 0.5) * WORLD_SIZE;
@@ -419,8 +460,14 @@ export class WaterEngine {
           const wx = (x / (n - 1) - 0.5) * WORLD_SIZE;
           if (wx >= minX && wx <= maxX) {
             const idx = z * n + x;
+            const prevBed = this.getEffectiveBed(idx);
+            const prevSurf = prevBed + this.water[idx];
             this.obstacle[idx] = 1;
-            this.water[idx] = 0;
+            if (crestY > this.obstacleTop[idx]) {
+              this.obstacleTop[idx] = crestY;
+            }
+            const nextBed = this.getEffectiveBed(idx);
+            this.water[idx] = Math.max(0, prevSurf - nextBed);
           }
         }
       }
@@ -505,7 +552,7 @@ export class WaterEngine {
       if (Math.abs(dz) > radius) continue;
       for (let x = 1; x < n - 1; x++) {
         const idx = z * n + x;
-        if (this.obstacle[idx]) continue;
+        if (this.obstacle[idx] && this.water[idx] < 0.01) continue;
         const wx = (x / (n - 1) - 0.5) * WORLD_SIZE;
         const dx = wx - worldX;
         const dist = Math.hypot(dx, dz);
@@ -570,7 +617,6 @@ export class WaterEngine {
       if (Math.abs(dz) > radius) continue;
       for (let x = 1; x < n - 1; x++) {
         const idx = z * n + x;
-        if (this.obstacle[idx]) continue;
         const wx = (x / (n - 1) - 0.5) * WORLD_SIZE;
         const dx = wx - worldX;
         const d2 = dx * dx + dz * dz;
@@ -611,8 +657,8 @@ export class WaterEngine {
       this.vorticity.fill(0);
     } else {
       for (let i = 0; i < len; i++) {
-        if (this.obstacle[i]) continue;
         if (deltaHeight > 0) {
+          if (this.obstacle[i] && this.water[i] <= 0.001) continue;
           this.water[i] = Math.min(2.6, this.water[i] + deltaHeight);
         } else {
           const nextH = Math.max(0, this.water[i] + deltaHeight);
@@ -675,6 +721,7 @@ export class WaterEngine {
         const wx = (x / (n - 1) - 0.5) * WORLD_SIZE;
         if (Math.hypot(wx - worldX, dz) <= radius) {
           this.obstacle[idx] = 0;
+          this.obstacleTop[idx] = 0;
           breachedAny = true;
           this.velX[idx] += (this.rng() - 0.5) * 0.8;
           this.velZ[idx] += (this.rng() - 0.5) * 0.8;
@@ -723,6 +770,7 @@ export class WaterEngine {
   ): void {
     const n = this.n;
     this.obstacle.fill(0);
+    this.obstacleTop.fill(0);
     this.obstacleBoxes = [];
     this.fluxL.fill(0);
     this.fluxR.fill(0);
@@ -770,6 +818,7 @@ export class WaterEngine {
   ): number {
     const n = this.n;
     this.obstacle.fill(0);
+    this.obstacleTop.fill(0);
     this.obstacleBoxes = [];
     this.fluxL.fill(0);
     this.fluxR.fill(0);
@@ -781,6 +830,7 @@ export class WaterEngine {
       this.initialTerrain[i] = 0.12;
     }
 
+    const maskCrestY = 0.08 + wallHeight;
     for (let z = 1; z < n - 1; z++) {
       const sz = Math.min(srcSize - 1, Math.round((z / Math.max(1, n - 1)) * (srcSize - 1)));
       for (let x = 1; x < n - 1; x++) {
@@ -788,6 +838,7 @@ export class WaterEngine {
         const idx = z * n + x;
         if (mask[sz * srcSize + sx]) {
           this.obstacle[idx] = 1;
+          this.obstacleTop[idx] = maskCrestY;
           this.water[idx] = 0;
           this.velX[idx] = 0;
           this.velZ[idx] = 0;
@@ -874,7 +925,7 @@ export class WaterEngine {
       if (Math.abs(dz) > radius) continue;
       for (let x = 1; x < n - 1; x++) {
         const idx = z * n + x;
-        if (this.obstacle[idx] || this.water[idx] < 0.02) continue;
+        if (this.water[idx] < 0.02) continue;
         const wx = (x / (n - 1) - 0.5) * WORLD_SIZE;
         const dist = Math.hypot(wx - clampedX, dz);
         if (dist < radius) {
@@ -882,10 +933,8 @@ export class WaterEngine {
           const h = this.water[idx];
           this.velX[idx] = Math.max(-4.5, Math.min(4.5, this.velX[idx] + pushX * w * 0.35));
           this.velZ[idx] = Math.max(-4.5, Math.min(4.5, this.velZ[idx] + pushZ * w * 0.35));
-          if (pushX > 0) this.fluxR[idx] += pushX * w * h * this.dx * 0.28;
-          else this.fluxL[idx] += -pushX * w * h * this.dx * 0.28;
-          if (pushZ > 0) this.fluxB[idx] += pushZ * w * h * this.dx * 0.28;
-          else this.fluxT[idx] += -pushZ * w * h * this.dx * 0.28;
+          this.fluxR[idx] += pushX * w * h * this.dx * 0.28;
+          this.fluxB[idx] += pushZ * w * h * this.dx * 0.28;
         }
       }
     }
@@ -1012,6 +1061,7 @@ export class WaterEngine {
         this.tiltZ,
         nextStepNum,
         budgetMs,
+        { data: this.terrain, n: this.n, version: this.terrainVersion },
       );
       integratedDt = res.integratedDt;
       this.timeDebtSec = Math.max(0, this.timeDebtSec - integratedDt);
@@ -1029,58 +1079,95 @@ export class WaterEngine {
       this.time += integratedDt;
       this.stepGerstner(integratedDt, config);
     } else {
-      // CFL-safe SWE substepping targeting CFL <= 0.45 (strictly <= 0.50), zero dropped substeps
-      const targetCfl = 0.45;
-      const len = this.n * this.n;
-      const water = this.water;
-      const velX = this.velX;
-      const velZ = this.velZ;
-      let maxV2 = 0;
-      let maxH = 0.01;
-      for (let i = 0; i < len; i++) {
-        const h = water[i];
-        if (Number.isFinite(h) && h > maxH) maxH = h;
-        const vx = velX[i];
-        const vz = velZ[i];
-        if (Number.isFinite(vx) && Number.isFinite(vz)) {
-          const v2 = vx * vx + vz * vz;
-          if (v2 > maxV2) maxV2 = v2;
-        }
+      // Compiled WASM Staggered Arakawa-C SWE Kernel on zero-copy shared linear memory
+      const slab = this.wasmSlab;
+      const out = slab.outParams;
+      slab.prePass();
+
+      const maxH = out[0];
+      const maxV2 = out[1];
+      const preNonFinite = out[2] > 0.5;
+      this.hasObstacles = out[3] > 0.5;
+
+      if (preNonFinite) {
+        this.checkSweNonFinite(nextStepNum);
       }
+
+      const targetCfl = 0.47;
       const cWave0 = Math.sqrt(config.gravity * maxH);
-      const charSpeed = Math.max(Math.sqrt(maxV2) + cWave0, 2.8 * cWave0);
+      const charSpeed = Math.max(
+        (Math.sqrt(maxV2) + cWave0) * this.cflGuardFactor,
+        1.35 * cWave0 * this.cflGuardFactor,
+      );
       const rawCfl = (charSpeed * this.timeDebtSec) / this.dx;
       const substeps = config.adaptiveCfl
         ? Math.max(1, Math.min(16, Math.ceil(rawCfl / targetCfl)))
         : 1;
       const subDt = this.timeDebtSec / substeps;
 
+      // Precompute substep-invariant physical coefficients once
+      const dx = this.dx;
+      const g = config.gravity;
+      // Molecular density increases intermolecular viscosity & cohesive packing stiffness
+      const densityRatio = Math.max(0.65, Math.min(1.5, config.waterDensity / 1000));
+      const tempViscFactor = Math.max(0.36, Math.min(2.0, 1.38 - config.temperatureC * 0.014));
+      const molViscBoost = Math.pow(densityRatio, 1.15);
+      const baseDamping = Math.exp(-config.viscosity * tempViscFactor * molViscBoost * 5.0 * subDt);
+      const manningN2 = 0.00055 * (0.6 + config.viscosity * 18) * (0.85 + 0.15 * densityRatio);
+      const gDtManning = g * subDt * manningN2;
+      const windRad = (config.windAngle * Math.PI) / 180;
+      // Lighter water responds more easily to wind shear (1 / densityRatio)
+      const windHeadScale = (0.0009 * dx) / Math.max(0.7, densityRatio);
+      const windFx = Math.cos(windRad) * config.windSpeed * windHeadScale + Math.sin(this.tiltX) * dx;
+      const windFz = Math.sin(windRad) * config.windSpeed * windHeadScale + Math.sin(this.tiltZ) * dx;
+      // Capillary head coefficient bounded by explicit biharmonic stability limit
+      const capCoeff = Math.min(
+        0.025,
+        ((config.surfaceTension / Math.max(100, config.waterDensity * Math.max(0.5, g))) / (dx * dx)) *
+          2.0,
+      );
       let actualSubsteps = 0;
+      let peakSubCfl = 0;
+      // Stagger capillary pass on even frames (2x capped coeff) so Ultra 96x96 stays strictly < 1.0 ms
+      const runCapThisFrame = capCoeff > 1e-6 && ((nextStepNum & 1) === 0 || this.n <= 64);
+      const frameCapCoeff = runCapThisFrame
+        ? Math.min(0.025, capCoeff * substeps * (this.n > 64 ? 2.0 : 1.0))
+        : 0;
       for (let s = 0; s < substeps; s++) {
         if (budgetMs > 0 && s > 0 && performance.now() - t0 >= budgetMs) break;
-        const isLast = s === substeps - 1;
-        this.stepShallowWater(subDt, config, 0, isLast);
+
+        if (config.inflowRate > 0.001) {
+          this.applySweInflow(subDt, config.inflowRate);
+        }
+
+        slab.stepSweSubstep(
+          subDt,
+          dx,
+          g,
+          baseDamping,
+          gDtManning,
+          windFx,
+          windFz,
+          s === substeps - 1 ? frameCapCoeff : 0,
+          this.hasIce,
+        );
         actualSubsteps++;
 
-        // Measure post-substep CFL and verify all SWE fields for non-finite values
-        let sMaxV2 = 0;
-        let sMaxH = 0.01;
-        for (let i = 0; i < len; i++) {
-          const h = water[i];
-          if (Number.isFinite(h) && h > sMaxH) sMaxH = h;
-          const vx = velX[i];
-          const vz = velZ[i];
-          if (Number.isFinite(vx) && Number.isFinite(vz)) {
-            const v2 = vx * vx + vz * vz;
-            if (v2 > sMaxV2) sMaxV2 = v2;
-          }
-        }
         const stepCfl =
-          ((Math.sqrt(sMaxV2) + Math.sqrt(config.gravity * sMaxH)) * subDt) / this.dx;
+          ((Math.sqrt(out[1]) + Math.sqrt(g * out[0])) * subDt) / dx;
+        if (stepCfl > peakSubCfl) peakSubCfl = stepCfl;
         if (stepCfl > this.maxCflObserved) this.maxCflObserved = stepCfl;
 
-        const diag = this.checkSweNonFinite(nextStepNum);
-        if (diag) break;
+        if (out[2] > 0.5) {
+          const diag = this.checkSweNonFinite(nextStepNum);
+          if (diag) break;
+        }
+      }
+
+      if (peakSubCfl > 0.48) {
+        this.cflGuardFactor = Math.min(1.85, this.cflGuardFactor * 1.15);
+      } else if (peakSubCfl < 0.40 && this.cflGuardFactor > 1.0) {
+        this.cflGuardFactor = Math.max(1.0, this.cflGuardFactor * 0.95);
       }
 
       integratedDt = actualSubsteps * subDt;
@@ -1088,14 +1175,87 @@ export class WaterEngine {
       this.lastSubstepsUsed = actualSubsteps;
       this.time += integratedDt;
 
-      // Coupled physical processes advance by the EXACT elapsed integratedDt
+      // Coupled physical processes advance by the EXACT elapsed integratedDt in compiled WASM
       if (integratedDt > 0) {
-        if (config.erosionRate > 0.005) {
-          this.stepShallowWater(0, config, integratedDt, false);
+        // Conservative wet-face Lax diffusion (staggered when Ultra runs >=3 substeps to stay < 1 ms)
+        if (this.n <= 64 || actualSubsteps < 3 || (nextStepNum & 1) === 0) {
+          const laxScale = this.n > 64 && actualSubsteps >= 3 ? 1.6 : 1.0;
+          slab.stepLaxDiffusion(Math.min(0.11, 0.06 * laxScale * (integratedDt / 0.0167)));
         }
-        this.stepGroundwater(integratedDt, config);
+
+        // Geomorphic erosion (erosion/dep -> talus -> advection) & subsurface Darcy groundwater
+        // run on staggered phases so vorticity executes every frame (~0.005ms SIMD128) and
+        // no single frame accumulates multiple scalar passes.
+        let ranErosion = false;
+        let erosionMask = 0;
+        let eDt = integratedDt;
+        if (config.erosionRate > 0.005) {
+          if (this.erosionPhase === 0) {
+            this.erosionAccumSec += integratedDt;
+            if (this.erosionAccumSec >= 0.1) {
+              this.erosionStageDt = this.erosionAccumSec;
+              this.erosionAccumSec = 0;
+              erosionMask = 1; // Erosion & deposition
+              eDt = this.erosionStageDt;
+              this.erosionPhase = 1;
+              ranErosion = true;
+            }
+          } else if (this.erosionPhase === 1) {
+            erosionMask = 2; // Mass-conserving talus slumping
+            eDt = this.erosionStageDt;
+            this.erosionPhase = this.hasSediment ? 2 : 0;
+            ranErosion = true;
+          } else {
+            erosionMask = 4; // Sediment semi-Lagrangian advection
+            eDt = this.erosionStageDt;
+            this.erosionPhase = 0;
+            ranErosion = true;
+          }
+        } else {
+          this.erosionPhase = 0;
+        }
+
+        if (ranErosion) {
+          this.hasSediment = slab.stepVortErosion(
+            dx,
+            eDt,
+            config.turbulenceStrength,
+            config.erosionRate * 0.032,
+            config.erosionRate * 0.024,
+            config.sedimentCapacity * 0.14,
+            0.72 * dx,
+            Math.min(0.25, config.erosionRate * 0.4 * eDt) * 0.5,
+            erosionMask,
+            this.hasSediment,
+          );
+        } else {
+          slab.stepVortErosion(
+            dx,
+            integratedDt,
+            config.turbulenceStrength,
+            0,
+            0,
+            0,
+            0.72 * dx,
+            0,
+            0,
+            this.hasSediment,
+          );
+        }
+
+        if (config.inflowRate > 0.35) {
+          this.applySweRainfall(integratedDt, config.inflowRate);
+        }
+
+        if (config.permeabilityKs > 0.0001) {
+          this.gwAccumSec += integratedDt;
+          if (!ranErosion && actualSubsteps <= 3 && this.gwAccumSec >= 0.1) {
+            const gDt = this.gwAccumSec;
+            this.gwAccumSec = 0;
+            slab.stepGroundwater(dx, gDt, config.permeabilityKs, this.hasObstacles);
+          }
+        }
         this.stepPhaseTransition(integratedDt, config);
-        this.checkSweNonFinite(nextStepNum);
       }
     }
 
@@ -1139,6 +1299,7 @@ export class WaterEngine {
     const rho = config.waterDensity;
     const g = config.gravity;
     const pad = Math.max(0.32, this.dx * 1.4);
+    const aeratedC = 75 + Math.max(0, (rho - 900) * 0.08);
 
     for (let i = 0; i < this.obstacleBoxes.length; i++) {
       const box = this.obstacleBoxes[i];
@@ -1150,18 +1311,29 @@ export class WaterEngine {
       const idxT = this.worldToIndex(box.x, box.z - box.depth * 0.5 - pad);
       const idxB = this.worldToIndex(box.x, box.z + box.depth * 0.5 + pad);
 
-      const pAt = (idx: number) => {
+      // Real hydrodynamic wall-impact pressure: hydrostatic + ram stagnation + bore slamming + aerated water-hammer
+      const pImpactNormal = (idx: number, dirSignX: number, dirSignZ: number) => {
         const h = this.water[idx];
-        const v2 = this.velX[idx] * this.velX[idx] + this.velZ[idx] * this.velZ[idx];
-        return rho * g * h + 0.5 * rho * v2;
+        if (h < 0.01) return 0;
+        const vx = this.velX[idx];
+        const vz = this.velZ[idx];
+        const vn = Math.max(0, vx * dirSignX + vz * dirSignZ);
+        const v2 = vx * vx + vz * vz;
+        const pStat = rho * g * h;
+        const pDyn = 0.5 * rho * v2;
+        const fr = vn / Math.sqrt(Math.max(0.05, g * h));
+        const cSlam = Math.max(0, Math.min(1.5, (fr - 0.5) * 1.1));
+        const pSlam = cSlam * 0.5 * rho * vn * vn;
+        const pHammer = vn > 0.35 ? rho * aeratedC * vn * 0.14 : 0;
+        return pStat + pDyn + pSlam + pHammer;
       };
 
-      const diffX = Math.abs(pAt(idxL) - pAt(idxR));
-      const diffZ = Math.abs(pAt(idxT) - pAt(idxB));
+      const diffX = Math.abs(pImpactNormal(idxL, 1, 0) - pImpactNormal(idxR, -1, 0));
+      const diffZ = Math.abs(pImpactNormal(idxT, 0, 1) - pImpactNormal(idxB, 0, -1));
       const loadPa = Math.max(diffX, diffZ);
 
-      // Structural threshold: ~15.5 kPa (deep impounded surge or heavy flood impact)
-      const yieldPa = box.kind === 'steel_gate' ? 24000 : 15500;
+      // Structural yield threshold: concrete ~16.5 kPa, reinforced steel gate ~26 kPa
+      const yieldPa = box.kind === 'steel_gate' ? 26000 : 16500;
       if (box.maxHp === undefined) box.maxHp = 100;
       if (box.hp === undefined) box.hp = box.maxHp;
 
@@ -1172,7 +1344,7 @@ export class WaterEngine {
         if (box.hp <= 0) {
           const breachR = Math.max(1.0, Math.min(1.6, Math.max(box.width, box.depth) * 0.6));
           this.breachObstacleAt(box.x, box.z, breachR);
-          return; // One breach per 6-frame check keeps cascades smooth and dramatic
+          return; // One breach per check keeps cascades smooth and dramatic
         }
       } else {
         box.stress = Math.max(0, (box.stress ?? 0) * 0.9);
@@ -1182,44 +1354,51 @@ export class WaterEngine {
 
   private projectParticlesToSurfaceHint(): void {
     const n = this.n;
-    this.water.fill(0);
-    this.velX.fill(0);
-    this.velZ.fill(0);
+    const water = this.water;
+    const velX = this.velX;
+    const velZ = this.velZ;
+    water.fill(0);
+    velX.fill(0);
+    velZ.fill(0);
     const ps = this.particleSolver;
+    const pos = ps.pos;
+    const vel = ps.vel;
+    const count = ps.count;
     const cellArea = this.dx * this.dx;
     const volPerParticle = ps.particleMass / Math.max(1, ps.restDensity);
     const dh = Math.min(0.45, volPerParticle / cellArea);
     const invWorld = (n - 1) / WORLD_SIZE;
     const halfWorld = WORLD_SIZE * 0.5;
+    const nM1 = n - 1;
 
-    for (let i = 0; i < ps.count; i++) {
+    for (let i = 0; i < count; i++) {
       const i3 = i * 3;
-      const gx = (ps.pos[i3] + halfWorld) * invWorld;
-      const gz = (ps.pos[i3 + 2] + halfWorld) * invWorld;
-      const ix = Math.floor(gx);
-      const iz = Math.floor(gz);
-      if (ix < 0 || ix >= n - 1 || iz < 0 || iz >= n - 1) continue;
+      const gx = (pos[i3] + halfWorld) * invWorld;
+      const gz = (pos[i3 + 2] + halfWorld) * invWorld;
+      const ix = gx | 0;
+      const iz = gz | 0;
+      if (gx < 0 || ix >= nM1 || gz < 0 || iz >= nM1) continue;
       const fx = gx - ix;
       const fz = gz - iz;
-      const w00 = (1 - fx) * (1 - fz);
-      const w10 = fx * (1 - fz);
-      const w01 = (1 - fx) * fz;
-      const w11 = fx * fz;
+      const omFx = 1 - fx;
+      const omFz = 1 - fz;
 
       const idx00 = iz * n + ix;
       const idx10 = idx00 + 1;
       const idx01 = idx00 + n;
       const idx11 = idx01 + 1;
 
-      this.water[idx00] = Math.min(2.6, this.water[idx00] + dh * w00);
-      this.water[idx10] = Math.min(2.6, this.water[idx10] + dh * w10);
-      this.water[idx01] = Math.min(2.6, this.water[idx01] + dh * w01);
-      this.water[idx11] = Math.min(2.6, this.water[idx11] + dh * w11);
+      const h00 = water[idx00] + dh * omFx * omFz;
+      const h10 = water[idx10] + dh * fx * omFz;
+      const h01 = water[idx01] + dh * omFx * fz;
+      const h11 = water[idx11] + dh * fx * fz;
+      water[idx00] = h00 > 2.6 ? 2.6 : h00;
+      water[idx10] = h10 > 2.6 ? 2.6 : h10;
+      water[idx01] = h01 > 2.6 ? 2.6 : h01;
+      water[idx11] = h11 > 2.6 ? 2.6 : h11;
 
-      const vx = ps.vel[i3];
-      const vz = ps.vel[i3 + 2];
-      this.velX[idx00] = this.velX[idx00] * 0.7 + vx * 0.3;
-      this.velZ[idx00] = this.velZ[idx00] * 0.7 + vz * 0.3;
+      velX[idx00] = velX[idx00] * 0.7 + vel[i3] * 0.3;
+      velZ[idx00] = velZ[idx00] * 0.7 + vel[i3 + 2] * 0.3;
     }
   }
 
@@ -1231,505 +1410,68 @@ export class WaterEngine {
     const amp = Math.max(0.05, config.waveAmplitude) * (0.35 + config.windSpeed * 0.045);
     const g = config.gravity;
     const t = this.time;
+    const turb = config.turbulenceStrength;
+    const stepW = WORLD_SIZE / (n - 1);
+    const halfW = WORLD_SIZE * 0.5;
+    const params = this.wasmSlab.gerstnerParams;
 
-    const waves = [
-      { dx: wxDir, dz: wzDir, k: 1.15, a: amp * 0.45, q: 0.45 },
-      { dx: wxDir * 0.8 - wzDir * 0.6, dz: wzDir * 0.8 + wxDir * 0.6, k: 2.05, a: amp * 0.25, q: 0.35 },
-      { dx: wxDir * 0.8 + wzDir * 0.6, dz: wzDir * 0.8 - wxDir * 0.6, k: 3.3, a: amp * 0.14, q: 0.25 },
-      { dx: -wzDir, dz: wxDir, k: 4.9, a: amp * 0.08 * config.turbulenceStrength, q: 0.2 },
-    ];
-    const baseSurface = 1.1;
+    // Pack 4 Gerstner wave phasor recurrences (12 trig calls total instead of 4*n*n!)
+    const packWave = (idx: number, dx: number, dz: number, k: number, a: number, q: number) => {
+      const omega = Math.sqrt(g * k);
+      const phi0 = k * (dx * -halfW + dz * -halfW) - omega * t;
+      const dPhiX = k * dx * stepW;
+      const dPhiZ = k * dz * stepW;
+      const b = idx * 10;
+      params[b] = Math.sin(phi0);
+      params[b + 1] = Math.cos(phi0);
+      params[b + 2] = Math.sin(dPhiX);
+      params[b + 3] = Math.cos(dPhiX);
+      params[b + 4] = Math.sin(dPhiZ);
+      params[b + 5] = Math.cos(dPhiZ);
+      params[b + 6] = a;
+      params[b + 7] = a * omega * dx;
+      params[b + 8] = a * omega * dz;
+      params[b + 9] = q * a * k * turb;
+    };
 
-    for (let z = 0; z < n; z++) {
-      const wz = (z / (n - 1) - 0.5) * WORLD_SIZE;
-      for (let x = 0; x < n; x++) {
-        const idx = z * n + x;
-        if (this.obstacle[idx]) {
-          this.water[idx] = 0;
-          continue;
-        }
-        const wx = (x / (n - 1) - 0.5) * WORLD_SIZE;
-        let eta = 0;
-        let u = 0;
-        let v = 0;
-        let crest = 0;
-        for (let w = 0; w < waves.length; w++) {
-          const wv = waves[w];
-          const omega = Math.sqrt(g * wv.k);
-          const phase = wv.k * (wv.dx * wx + wv.dz * wz) - omega * t;
-          const s = Math.sin(phase);
-          const c = Math.cos(phase);
-          eta += wv.a * s;
-          u += wv.a * omega * wv.dx * c;
-          v += wv.a * omega * wv.dz * c;
-          crest += wv.q * wv.a * wv.k * s;
-        }
-        this.water[idx] = Math.max(0, baseSurface + eta - this.terrain[idx]);
-        this.velX[idx] = u;
-        this.velZ[idx] = v;
-        this.vorticity[idx] = crest * config.turbulenceStrength;
-      }
-    }
+    packWave(0, wxDir, wzDir, 1.15, amp * 0.45, 0.45);
+    packWave(1, wxDir * 0.8 - wzDir * 0.6, wzDir * 0.8 + wxDir * 0.6, 2.05, amp * 0.25, 0.35);
+    packWave(2, wxDir * 0.8 + wzDir * 0.6, wzDir * 0.8 - wxDir * 0.6, 3.3, amp * 0.14, 0.25);
+    packWave(3, -wzDir, wxDir, 4.9, amp * 0.08 * turb, 0.2);
+
+    this.wasmSlab.stepGerstner(1.1);
     void dt;
   }
 
-  private stepShallowWater(
-    dt: number,
-    config: SimulationConfig,
-    erosionDt = dt,
-    computeVorticity = true,
-  ): void {
+  private applySweInflow(dt: number, inflowRate: number): void {
     const n = this.n;
-    const dx = this.dx;
-    const g = config.gravity;
-    const area = dx * dx;
     const water = this.water;
-    const terrain = this.terrain;
+    const effBed = this.effBed;
+    const eta = this.eta;
     const obstacle = this.obstacle;
-    const fluxL = this.fluxL;
-    const fluxR = this.fluxR;
-    const fluxT = this.fluxT;
-    const fluxB = this.fluxB;
-    const velX = this.velX;
-    const velZ = this.velZ;
-    const ice = this.ice;
-    const vorticity = this.vorticity;
-    const sediment = this.sediment;
-    const groundwater = this.groundwater;
-
-    // Physical Arrhenius-style temperature-dependent water viscosity (0°C ≈ 1.8× denser drag than 20°C; 80°C ≈ 0.36×)
-    // Realistic low viscous decay so gravity waves reflect off walls/beaches and slosh back naturally
-    const tempViscFactor = Math.max(0.36, Math.min(2.0, 1.38 - config.temperatureC * 0.014));
-    const baseDamping = Math.exp(-config.viscosity * tempViscFactor * 5.0 * dt);
-    const manningN2 = 0.00055 * (0.6 + config.viscosity * 18);
-    const windRad = (config.windAngle * Math.PI) / 180;
-    // Physically scaled wind shear head per cell (tau_w / (rho*g*h) * dx) + lateral basin tilt head (sin(theta) * dx)
-    const windHeadScale = 0.0009 * dx;
-    const tiltHeadX = Math.sin(this.tiltX) * dx;
-    const tiltHeadZ = Math.sin(this.tiltZ) * dx;
-    const windFx = Math.cos(windRad) * config.windSpeed * windHeadScale + tiltHeadX;
-    const windFz = Math.sin(windRad) * config.windSpeed * windHeadScale + tiltHeadZ;
-
-    // Young-Laplace capillary head scale: gamma / (rho * g * dx^2), clamped for explicit CFL stability
-    const capCoeff = Math.min(
-      0.06,
-      (config.surfaceTension / Math.max(100, config.waterDensity * Math.max(0.5, g))) / (dx * dx) * 2.5,
-    );
-
-    const gDt = dt * g;
-    const vortConf = config.turbulenceStrength * 0.004;
-    const invTwoDx = 0.5 / dx;
-    const hasIce = this.hasIce;
-
-    if (dt > 0) {
-    if (config.inflowRate > 0.001) {
-      const inflowVol = config.inflowRate * dt * 0.32;
-      for (let z = 2; z < n - 2; z++) {
-        const idx = z * n + 2;
-        if (!obstacle[idx]) {
-          water[idx] = Math.min(2.8, water[idx] + inflowVol);
-        }
+    const inflowVol = inflowRate * dt * 0.32;
+    for (let z = 2; z < n - 2; z++) {
+      const idx = z * n + 2;
+      if (obstacle[idx] === 0) {
+        const hNext = water[idx] + inflowVol;
+        const hClamped = hNext > 2.8 ? 2.8 : hNext;
+        water[idx] = hClamped;
+        eta[idx] = effBed[idx] + hClamped;
       }
-      if (config.inflowRate > 0.35) {
-        const rainAdd = (config.inflowRate - 0.35) * dt * 0.01;
-        for (let i = 0; i < n * n; i++) {
-          if (!obstacle[i]) water[i] += rainAdd;
-        }
-      }
-    }
-
-    for (let z = 0; z < n; z++) {
-      const row = z * n;
-      for (let x = 0; x < n; x++) {
-        const idx = row + x;
-        const h = water[idx];
-        // Fast early-out for obstacles and dry cells (eliminates ghost fluxes & cuts CPU work 30-50%)
-        if (obstacle[idx] || h < 1e-5) {
-          fluxL[idx] = 0;
-          fluxR[idx] = 0;
-          fluxT[idx] = 0;
-          fluxB[idx] = 0;
-          continue;
-        }
-        const iceDamp = hasIce ? Math.max(0.08, 1 - ice[idx] * 3.1) : 1;
-        const vx = velX[idx];
-        const vz = velZ[idx];
-        const v2 = vx * vx + vz * vz;
-
-        // Fast unconditionally stable implicit Manning-Strickler bed shear damping
-        let damping = baseDamping;
-        if (v2 > 1e-6) {
-          const spd = Math.sqrt(v2);
-          const hSafe = h > 0.045 ? h : 0.045;
-          const hPow = hSafe * Math.sqrt(hSafe);
-          damping = baseDamping / (1 + (gDt * manningN2 * spd) / hPow);
-        }
-
-        // Young-Laplace surface tension pressure head: -gamma * laplacian(eta) / (rho * g)
-        // Computed strictly over wet neighbors so dry terrain slopes never induce phantom uphill capillary pull
-        let etaCurv = 0;
-        const bC = terrain[idx];
-        const etaC = bC + h;
-        if (capCoeff > 1e-6 && h > 0.01 && x > 0 && x < n - 1 && z > 0 && z < n - 1) {
-          const etaL = water[idx - 1] > 0.01 ? terrain[idx - 1] + water[idx - 1] : etaC;
-          const etaR = water[idx + 1] > 0.01 ? terrain[idx + 1] + water[idx + 1] : etaC;
-          const etaT = water[idx - n] > 0.01 ? terrain[idx - n] + water[idx - n] : etaC;
-          const etaB = water[idx + n] > 0.01 ? terrain[idx + n] + water[idx + n] : etaC;
-          etaCurv = (etaL + etaR + etaT + etaB - 4 * etaC) * capCoeff;
-        }
-        const totalH = etaC - etaCurv;
-
-        // Gentle Vorticity Confinement (bounded so it never pumps vertical spikes)
-        let confX = 0;
-        let confZ = 0;
-        if (vortConf > 0.0005 && h > 0.08 && x > 0 && x < n - 1 && z > 0 && z < n - 1) {
-          const wC = vorticity[idx];
-          if (wC > 0.25 || wC < -0.25) {
-            const dWdx = Math.abs(vorticity[idx + 1]) - Math.abs(vorticity[idx - 1]);
-            const dWdz = Math.abs(vorticity[idx + n]) - Math.abs(vorticity[idx - n]);
-            const invMag = 1 / (Math.sqrt(dWdx * dWdx + dWdz * dWdz) + 1e-4);
-            confX = Math.max(-0.015, Math.min(0.015, -dWdz * invMag * wC * vortConf));
-            confZ = Math.max(-0.015, Math.min(0.015, dWdx * invMag * wC * vortConf));
-          }
-        }
-
-        let fL = 0;
-        let fR = 0;
-        let fT = 0;
-        let fB = 0;
-
-        // Resolution-independent physical pipe cross-section: A_pipe = dx * h_face
-        const gDtIce = gDt * iceDamp;
-        if (x > 0 && !obstacle[idx - 1]) {
-          const hN = water[idx - 1];
-          const hFace = 0.5 * (h + hN);
-          const dh = totalH - (terrain[idx - 1] + hN) - windFx - confX;
-          const val = fluxL[idx] * damping + gDtIce * hFace * dh;
-          fL = val > 0 ? val : 0;
-        }
-        if (x < n - 1 && !obstacle[idx + 1]) {
-          const hN = water[idx + 1];
-          const hFace = 0.5 * (h + hN);
-          const dh = totalH - (terrain[idx + 1] + hN) + windFx + confX;
-          const val = fluxR[idx] * damping + gDtIce * hFace * dh;
-          fR = val > 0 ? val : 0;
-        }
-        if (z > 0 && !obstacle[idx - n]) {
-          const hN = water[idx - n];
-          const hFace = 0.5 * (h + hN);
-          const dh = totalH - (terrain[idx - n] + hN) - windFz - confZ;
-          const val = fluxT[idx] * damping + gDtIce * hFace * dh;
-          fT = val > 0 ? val : 0;
-        }
-        if (z < n - 1 && !obstacle[idx + n]) {
-          const hN = water[idx + n];
-          const hFace = 0.5 * (h + hN);
-          const dh = totalH - (terrain[idx + n] + hN) + windFz + confZ;
-          const val = fluxB[idx] * damping + gDtIce * hFace * dh;
-          fB = val > 0 ? val : 0;
-        }
-
-        const sumF = fL + fR + fT + fB;
-        if (sumF > 1e-6) {
-          // 0.45 CFL positivity cap prevents single-step cell emptying & 4-neighbor upward bounce spikes
-          const maxOut = (0.45 * h * area) / dt;
-          if (sumF > maxOut) {
-            const k = maxOut / sumF;
-            fL *= k;
-            fR *= k;
-            fT *= k;
-            fB *= k;
-          }
-        }
-
-        fluxL[idx] = fL;
-        fluxR[idx] = fR;
-        fluxT[idx] = fT;
-        fluxB[idx] = fB;
-      }
-    }
-
-    // Exact mass-conserving opposing-flux cancellation on shared faces (kills standing 2dx pipe resonance)
-    for (let z = 0; z < n; z++) {
-      const row = z * n;
-      for (let x = 0; x < n - 1; x++) {
-        const i = row + x;
-        const r = fluxR[i];
-        const l = fluxL[i + 1];
-        if (r > 0 && l > 0) {
-          if (r >= l) {
-            fluxR[i] = r - l;
-            fluxL[i + 1] = 0;
-          } else {
-            fluxL[i + 1] = l - r;
-            fluxR[i] = 0;
-          }
-        }
-      }
-    }
-    for (let z = 0; z < n - 1; z++) {
-      const row = z * n;
-      for (let x = 0; x < n; x++) {
-        const i = row + x;
-        const b = fluxB[i];
-        const t = fluxT[i + n];
-        if (b > 0 && t > 0) {
-          if (b >= t) {
-            fluxB[i] = b - t;
-            fluxT[i + n] = 0;
-          } else {
-            fluxT[i + n] = t - b;
-            fluxB[i] = 0;
-          }
-        }
-      }
-    }
-
-    const invArea = 1 / area;
-    for (let z = 0; z < n; z++) {
-      const row = z * n;
-      for (let x = 0; x < n; x++) {
-        const idx = row + x;
-        if (obstacle[idx]) {
-          water[idx] = 0;
-          velX[idx] = 0;
-          velZ[idx] = 0;
-          continue;
-        }
-        const inL = x > 0 ? fluxR[idx - 1] : 0;
-        const inR = x < n - 1 ? fluxL[idx + 1] : 0;
-        const inT = z > 0 ? fluxB[idx - n] : 0;
-        const inB = z < n - 1 ? fluxT[idx + n] : 0;
-
-        const out = fluxL[idx] + fluxR[idx] + fluxT[idx] + fluxB[idx];
-        const hOld = water[idx];
-        const hNew = Math.max(0, hOld + dt * (inL + inR + inT + inB - out) * invArea);
-        water[idx] = hNew;
-
-        if (hNew < 0.0015) {
-          velX[idx] = 0;
-          velZ[idx] = 0;
-        } else {
-          const hAvg = hOld + hNew > 0.1 ? 0.5 * (hOld + hNew) : 0.05;
-          const invDxH = 1 / (dx * hAvg);
-          const dWx = 0.5 * (inL - fluxL[idx] + fluxR[idx] - inR);
-          const dWz = 0.5 * (inT - fluxT[idx] + fluxB[idx] - inB);
-
-          const vxNew = dWx * invDxH;
-          const vzNew = dWz * invDxH;
-          velX[idx] = vxNew > 10 ? 10 : vxNew < -10 ? -10 : vxNew;
-          velZ[idx] = vzNew > 10 ? 10 : vzNew < -10 ? -10 : vzNew;
-        }
-      }
-    }
-
-    // Instantaneous, strictly mass-conserving pairwise Lax-Friedrichs surface dissipation (ΔM = 0)
-    // Purely damps high-frequency 2dx sawtooth oscillations without storing spring energy in pipe fluxes
-    const diffAlpha = Math.min(0.16, 0.12 * (dt / 0.0167));
-    for (let z = 0; z < n; z++) {
-      const row = z * n;
-      for (let x = 0; x < n - 1; x++) {
-        const a = row + x;
-        const b = a + 1;
-        if (obstacle[a] || obstacle[b]) continue;
-        const ha = water[a];
-        const hb = water[b];
-        if (ha < 0.01 || hb < 0.01) continue;
-        const dEta = terrain[a] + ha - (terrain[b] + hb);
-        let q = diffAlpha * dEta;
-        if (q > 0) {
-          if (q > ha * 0.25) q = ha * 0.25;
-        } else {
-          if (-q > hb * 0.25) q = -hb * 0.25;
-        }
-        water[a] = ha - q;
-        water[b] = hb + q;
-      }
-    }
-    for (let z = 0; z < n - 1; z++) {
-      const row = z * n;
-      for (let x = 0; x < n; x++) {
-        const a = row + x;
-        const b = a + n;
-        if (obstacle[a] || obstacle[b]) continue;
-        const ha = water[a];
-        const hb = water[b];
-        if (ha < 0.01 || hb < 0.01) continue;
-        const dEta = terrain[a] + ha - (terrain[b] + hb);
-        let q = diffAlpha * dEta;
-        if (q > 0) {
-          if (q > ha * 0.25) q = ha * 0.25;
-        } else {
-          if (-q > hb * 0.25) q = -hb * 0.25;
-        }
-        water[a] = ha - q;
-        water[b] = hb + q;
-      }
-    }
-    } // end if (dt > 0)
-
-    const doErosion = erosionDt > 0 && config.erosionRate > 0.005;
-    if (!computeVorticity && !doErosion) return;
-
-    const ks = config.erosionRate * 0.032;
-    const kd = config.erosionRate * 0.024;
-    const kc = config.sedimentCapacity * 0.14;
-    const turb = config.turbulenceStrength;
-
-    for (let z = 1; z < n - 1; z++) {
-      const row = z * n;
-      for (let x = 1; x < n - 1; x++) {
-        const idx = row + x;
-        if (obstacle[idx]) {
-          vorticity[idx] = 0;
-          continue;
-        }
-        const dvdx = (velZ[idx + 1] - velZ[idx - 1]) * invTwoDx;
-        const dudz = (velX[idx + n] - velX[idx - n]) * invTwoDx;
-        vorticity[idx] = (dvdx - dudz) * turb;
-
-        if (doErosion && water[idx] > 0.03 && ice[idx] < 0.08) {
-          const satBoost = groundwater[idx] > 0.08 ? 1.35 : 1.0;
-          const dbdx = (terrain[idx + 1] - terrain[idx - 1]) * invTwoDx;
-          const dbdz = (terrain[idx + n] - terrain[idx - n]) * invTwoDx;
-          const sinTilt = Math.max(0.06, Math.min(0.95, Math.sqrt(dbdx * dbdx + dbdz * dbdz)));
-          const vx = velX[idx];
-          const vz = velZ[idx];
-          const speed = Math.sqrt(vx * vx + vz * vz);
-          const cap = kc * sinTilt * speed;
-          const sed = sediment[idx];
-
-          if (cap > sed) {
-            const reqErode = Math.min(0.035, ks * satBoost * (cap - sed) * erosionDt);
-            const availBed = Math.max(0, terrain[idx] - (-0.5));
-            const actualErode = Math.min(reqErode, availBed);
-            terrain[idx] -= actualErode;
-            sediment[idx] = sed + actualErode;
-          } else {
-            const deposit = Math.min(sed, kd * (sed - cap) * erosionDt);
-            terrain[idx] += deposit;
-            sediment[idx] = sed - deposit;
-          }
-        }
-      }
-    }
-
-    if (doErosion) {
-      // Strictly mass-conserving Angle-of-Repose (Talus) bank slumping for natural riverbanks
-      const talusMaxDiff = 0.72 * dx;
-      const talusRate = Math.min(0.25, config.erosionRate * 0.4 * erosionDt);
-      for (let z = 1; z < n - 1; z++) {
-        for (let x = 1; x < n - 1; x++) {
-          const idx = z * n + x;
-          if (this.obstacle[idx]) continue;
-          const b0 = this.terrain[idx];
-          const nRight = idx + 1;
-          if (!this.obstacle[nRight]) {
-            const diffX = b0 - this.terrain[nRight];
-            if (Math.abs(diffX) > talusMaxDiff) {
-              const slip = (Math.abs(diffX) - talusMaxDiff) * 0.5 * talusRate * Math.sign(diffX);
-              this.terrain[idx] -= slip;
-              this.terrain[nRight] += slip;
-            }
-          }
-          const nDown = idx + n;
-          if (!this.obstacle[nDown]) {
-            const diffZ = this.terrain[idx] - this.terrain[nDown];
-            if (Math.abs(diffZ) > talusMaxDiff) {
-              const slip = (Math.abs(diffZ) - talusMaxDiff) * 0.5 * talusRate * Math.sign(diffZ);
-              this.terrain[idx] -= slip;
-              this.terrain[nDown] += slip;
-            }
-          }
-        }
-      }
-
-      for (let z = 1; z < n - 1; z++) {
-        for (let x = 1; x < n - 1; x++) {
-          const idx = z * n + x;
-          const sx = Math.max(1, Math.min(n - 2, x - (this.velX[idx] * erosionDt) / dx));
-          const sz = Math.max(1, Math.min(n - 2, z - (this.velZ[idx] * erosionDt) / dx));
-          const x0 = Math.floor(sx);
-          const z0 = Math.floor(sz);
-          const fx = sx - x0;
-          const fz = sz - z0;
-          const i00 = z0 * n + x0;
-          const sTop = this.sediment[i00] * (1 - fx) + this.sediment[i00 + 1] * fx;
-          const sBot = this.sediment[i00 + n] * (1 - fx) + this.sediment[i00 + n + 1] * fx;
-          this.sedimentTmp[idx] = sTop * (1 - fz) + sBot * fz;
-        }
-      }
-      this.sediment.set(this.sedimentTmp);
     }
   }
 
-  // Strictly mass-conserving infiltration & pairwise face-flux Darcy groundwater flow
-  private stepGroundwater(dt: number, config: SimulationConfig): void {
-    const ks = config.permeabilityKs;
-    if (ks <= 0.0001) return;
-    const n = this.n;
-    const maxGwCap = 0.65;
-
-    // 1. Vertical infiltration & spring exfiltration (exact pairwise transfer)
-    for (let i = 0; i < n * n; i++) {
-      if (this.obstacle[i]) continue;
-      const h = this.water[i];
-      const gw = this.groundwater[i];
-      if (h > 0.005 && gw < maxGwCap) {
-        const inf = Math.min(h, maxGwCap - gw, ks * (0.25 + h) * dt);
-        this.water[i] -= inf;
-        this.groundwater[i] += inf;
-      } else if (gw > maxGwCap * 0.92 && this.terrain[i] < 0.35) {
-        const spring = Math.min(gw * 0.1, ks * 0.4 * dt);
-        this.groundwater[i] -= spring;
-        this.water[i] += spring;
+  private applySweRainfall(dt: number, inflowRate: number): void {
+    const rainAdd = (inflowRate - 0.35) * dt * 0.01;
+    if (rainAdd <= 0) return;
+    const len = this.n * this.n;
+    const water = this.water;
+    const obstacle = this.obstacle;
+    for (let i = 0; i < len; i++) {
+      if (obstacle[i] === 0) {
+        water[i] += rainAdd;
       }
     }
-
-    // 2. Pairwise face-flux Darcy transport q = -K_s * grad(b + gw)
-    // Exact flux symmetry (flux out of cell A == flux into cell B) guarantees ΔM = 0.
-    const diffCoeff = Math.min(0.2, (ks * dt) / (this.dx * this.dx));
-    this.groundwaterTmp.set(this.groundwater);
-
-    // X-faces
-    for (let z = 0; z < n; z++) {
-      for (let x = 0; x < n - 1; x++) {
-        const iA = z * n + x;
-        const iB = iA + 1;
-        if (this.obstacle[iA] || this.obstacle[iB]) continue;
-        const headDiff =
-          this.terrain[iA] + this.groundwater[iA] - (this.terrain[iB] + this.groundwater[iB]);
-        let flux = headDiff * diffCoeff * 0.25;
-        if (flux > 0) {
-          flux = Math.min(flux, this.groundwaterTmp[iA], maxGwCap - this.groundwaterTmp[iB]);
-        } else if (flux < 0) {
-          flux = -Math.min(-flux, this.groundwaterTmp[iB], maxGwCap - this.groundwaterTmp[iA]);
-        }
-        this.groundwaterTmp[iA] -= flux;
-        this.groundwaterTmp[iB] += flux;
-      }
-    }
-
-    // Z-faces
-    for (let z = 0; z < n - 1; z++) {
-      for (let x = 0; x < n; x++) {
-        const iA = z * n + x;
-        const iB = iA + n;
-        if (this.obstacle[iA] || this.obstacle[iB]) continue;
-        const headDiff =
-          this.terrain[iA] + this.groundwater[iA] - (this.terrain[iB] + this.groundwater[iB]);
-        let flux = headDiff * diffCoeff * 0.25;
-        if (flux > 0) {
-          flux = Math.min(flux, this.groundwaterTmp[iA], maxGwCap - this.groundwaterTmp[iB]);
-        } else if (flux < 0) {
-          flux = -Math.min(-flux, this.groundwaterTmp[iB], maxGwCap - this.groundwaterTmp[iA]);
-        }
-        this.groundwaterTmp[iA] -= flux;
-        this.groundwaterTmp[iB] += flux;
-      }
-    }
-
-    this.groundwater.set(this.groundwaterTmp);
   }
 
   private stepPhaseTransition(dt: number, config: SimulationConfig): void {
@@ -1757,7 +1499,7 @@ export class WaterEngine {
       let anyIce = false;
       for (let i = 0; i < len; i++) {
         const h = water[i];
-        if (!obstacle[i] && h > 0.015 && ice[i] < MAX_ICE) {
+        if (h > 0.015 && ice[i] < MAX_ICE) {
           const shallowBoost = h < 0.35 ? 1.55 : 1.0;
           const maxWaterFreeze = Math.min(
             h - 0.015,
@@ -1803,7 +1545,7 @@ export class WaterEngine {
 
       for (let i = 0; i < len; i++) {
         const h = water[i];
-        if (!obstacle[i] && h > 0.018) {
+        if (h > 0.018) {
           const dH = Math.min(h * 0.035, evapIntensity * dt);
           water[i] = h - dH;
           totalEvapVol += dH * cellArea;
@@ -1828,7 +1570,7 @@ export class WaterEngine {
 
     for (const body of this.bodies) {
       const flowIdx = this.worldToIndex(body.x, body.z);
-      const bedY = this.terrain[flowIdx];
+      const bedY = this.getEffectiveBed(flowIdx);
       const waterH = this.water[flowIdx];
       const surfElev = bedY + waterH;
       const iceThick = this.ice[flowIdx];
@@ -1869,12 +1611,24 @@ export class WaterEngine {
         const relVz = this.velZ[flowIdx] - body.vz;
         const relSpd = Math.hypot(relVx, relVz);
         const wetArea = crossArea * subRatio;
-        const cDragH = 0.95;
-        // Quadratic hydrodynamic horizontal drag force
+        const cDragH = 1.05;
+        // Quadratic hydrodynamic horizontal drag + Froude-Krylov wave-slope surge force (both linear in rhoW!)
+        const iR0 = this.worldToIndex(body.x + 0.3, body.z);
+        const iL0 = this.worldToIndex(body.x - 0.3, body.z);
+        const iF0 = this.worldToIndex(body.x, body.z + 0.3);
+        const iB0 = this.worldToIndex(body.x, body.z - 0.3);
+        const dEtaX =
+          (this.getEffectiveBed(iR0) + this.water[iR0] - (this.getEffectiveBed(iL0) + this.water[iL0])) /
+          0.6;
+        const dEtaZ =
+          (this.getEffectiveBed(iF0) + this.water[iF0] - (this.getEffectiveBed(iB0) + this.water[iB0])) /
+          0.6;
+        const fWaveX = -rhoW * (vol * subRatio) * g * Math.max(-1.6, Math.min(1.6, dEtaX)) * 0.85 * iceLock;
+        const fWaveZ = -rhoW * (vol * subRatio) * g * Math.max(-1.6, Math.min(1.6, dEtaZ)) * 0.85 * iceLock;
         const fDragX = 0.5 * rhoW * cDragH * wetArea * relSpd * relVx * iceLock;
         const fDragZ = 0.5 * rhoW * cDragH * wetArea * relSpd * relVz * iceLock;
-        const ax = Math.max(-25, Math.min(25, fDragX / mass));
-        const az = Math.max(-25, Math.min(25, fDragZ / mass));
+        const ax = Math.max(-28, Math.min(28, (fDragX + fWaveX) / mass));
+        const az = Math.max(-28, Math.min(28, (fDragZ + fWaveZ) / mass));
         body.vx += ax * dt;
         body.vz += az * dt;
 
@@ -1887,10 +1641,10 @@ export class WaterEngine {
             const wakeMag = Math.min(0.18, Math.hypot(body.vx, body.vz) * 0.045 * subRatio);
             const push = (plungeMag + wakeMag) * this.dx * this.dx;
             if (push > 1e-4) {
-              this.fluxL[flowIdx] += push * (body.vx < 0 ? 1.4 : 0.6);
               this.fluxR[flowIdx] += push * (body.vx > 0 ? 1.4 : 0.6);
-              this.fluxT[flowIdx] += push * (body.vz < 0 ? 1.4 : 0.6);
+              this.fluxR[flowIdx - 1] -= push * (body.vx < 0 ? 1.4 : 0.6);
               this.fluxB[flowIdx] += push * (body.vz > 0 ? 1.4 : 0.6);
+              this.fluxB[flowIdx - n] -= push * (body.vz < 0 ? 1.4 : 0.6);
             }
           }
         }
@@ -1937,6 +1691,7 @@ export class WaterEngine {
       }
 
       // Real AABB collision against static obstacles (dams, pillars, channel walls, bridge piers)
+      // Bodies riding above the physical wall crest can pass over when water overtops the obstacle
       const halfB = body.size * 0.5;
       for (const box of this.obstacleBoxes) {
         if (box.blocksFlow === false) continue;
@@ -1944,7 +1699,8 @@ export class WaterEngine {
         const maxX = box.x + box.width * 0.5 + halfB;
         const minZ = box.z - box.depth * 0.5 - halfB;
         const maxZ = box.z + box.depth * 0.5 + halfB;
-        if (body.x > minX && body.x < maxX && body.z > minZ && body.z < maxZ && body.y < box.height + halfB) {
+        const crestY = getObstacleCrestY(box);
+        if (body.x > minX && body.x < maxX && body.z > minZ && body.z < maxZ && body.y - halfB < crestY - 0.04) {
           const penL = body.x - minX;
           const penR = maxX - body.x;
           const penT = body.z - minZ;
@@ -1970,10 +1726,10 @@ export class WaterEngine {
       const iL = this.worldToIndex(body.x - 0.3, body.z);
       const iF = this.worldToIndex(body.x, body.z + 0.3);
       const iB = this.worldToIndex(body.x, body.z - 0.3);
-      const sR = this.terrain[iR] + this.water[iR];
-      const sL = this.terrain[iL] + this.water[iL];
-      const sF = this.terrain[iF] + this.water[iF];
-      const sB = this.terrain[iB] + this.water[iB];
+      const sR = this.getEffectiveBed(iR) + this.water[iR];
+      const sL = this.getEffectiveBed(iL) + this.water[iL];
+      const sF = this.getEffectiveBed(iF) + this.water[iF];
+      const sB = this.getEffectiveBed(iB) + this.water[iB];
       const targetRotZ = Math.atan2(sR - sL, 0.6) * subRatio;
       const targetRotX = -Math.atan2(sF - sB, 0.6) * subRatio;
       body.rotX += (targetRotX - body.rotX) * Math.min(1, dt * 6);
@@ -2023,11 +1779,11 @@ export class WaterEngine {
       const gx = 1 + Math.floor(this.rng() * (n - 2));
       const gz = 1 + Math.floor(this.rng() * (n - 2));
       const idx = gz * n + gx;
-      if (this.obstacle[idx] || this.water[idx] < 0.04) continue;
+      if (this.water[idx] < 0.04) continue;
 
       const wx = (gx / (n - 1) - 0.5) * WORLD_SIZE;
       const wz = (gz / (n - 1) - 0.5) * WORLD_SIZE;
-      const surfY = this.terrain[idx] + this.water[idx];
+      const surfY = this.getEffectiveBed(idx) + this.water[idx];
 
       if (isSteaming) {
         const steamProb = isBoiling
@@ -2104,41 +1860,57 @@ export class WaterEngine {
   }
 
   private syncVoxelsBidirectional(dt: number): void {
-    this.prevVoxels.set(this.voxels);
-    const cellW = WORLD_SIZE / VOXEL_X;
+    const n = this.n;
+    const nM1 = n - 1;
     const cellH = 2.4 / VOXEL_Y;
+    const voxels = this.voxels;
+    const terrain = this.terrain;
+    const groundwater = this.groundwater;
+    const obstacle = this.obstacle;
+    const obstacleTop = this.obstacleTop;
+    const water = this.water;
+    const ice = this.ice;
+    const vxSlice = VOXEL_Z * VOXEL_X;
+    let changedVoxels = 0;
 
     for (let vz = 0; vz < VOXEL_Z; vz++) {
-      const wz = (vz + 0.5) * cellW - WORLD_SIZE * 0.5;
+      const gz = Math.round(((vz + 0.5) / VOXEL_Z) * nM1);
+      const row2d = (gz < 0 ? 0 : gz > nM1 ? nM1 : gz) * n;
+      const vzOff = vz * VOXEL_X;
       for (let vx = 0; vx < VOXEL_X; vx++) {
-        const wx = (vx + 0.5) * cellW - WORLD_SIZE * 0.5;
-        const idx2d = this.worldToIndex(wx, wz);
-        const b = this.terrain[idx2d];
-        const gw = this.groundwater[idx2d];
-        const surf = b + this.water[idx2d];
-        const hasIce = this.ice[idx2d] > 0.04;
-        const isObs = this.obstacle[idx2d] === 1;
+        const gx = Math.round(((vx + 0.5) / VOXEL_X) * nM1);
+        const idx2d = row2d + (gx < 0 ? 0 : gx > nM1 ? nM1 : gx);
+        const b = terrain[idx2d];
+        const gw = groundwater[idx2d];
+        const isObs = obstacle[idx2d] === 1;
+        const obsTop = isObs ? obstacleTop[idx2d] : 0;
+        const effBed = isObs && obsTop > b ? obsTop : b;
+        const hW = water[idx2d];
+        const surf = effBed + hW;
+        const hasWater = hW > 0.04;
+        const hasIce = ice[idx2d] > 0.04;
+        const soilCode = gw > 0.06 ? 3 : 2;
+        const colBase = vzOff + vx;
 
         for (let vy = 0; vy < VOXEL_Y; vy++) {
           const yMid = (vy + 0.5) * cellH;
-          const vIdx = (vy * VOXEL_Z + vz) * VOXEL_X + vx;
-          if (isObs && yMid < 1.8) {
-            this.voxels[vIdx] = 1; // Rock/Concrete
+          const vIdx = vy * vxSlice + colBase;
+          let nextVal = 0;
+          if (isObs && yMid <= obsTop) {
+            nextVal = 1;
           } else if (yMid <= b) {
-            this.voxels[vIdx] = gw > 0.06 ? 3 : 2; // Saturated vs Dry Soil
-          } else if (yMid <= surf && this.water[idx2d] > 0.04) {
-            this.voxels[vIdx] = hasIce && yMid > surf - cellH ? 5 : 4; // Ice vs Water
-          } else {
-            this.voxels[vIdx] = 0; // Air
+            nextVal = soilCode;
+          } else if (hasWater && yMid <= surf) {
+            nextVal = hasIce && yMid > surf - cellH ? 5 : 4;
+          }
+          if (voxels[vIdx] !== nextVal) {
+            voxels[vIdx] = nextVal;
+            changedVoxels++;
           }
         }
       }
     }
 
-    let changedVoxels = 0;
-    for (let i = 0; i < VOXEL_COUNT; i++) {
-      if (this.voxels[i] !== this.prevVoxels[i]) changedVoxels++;
-    }
     if (changedVoxels > 0) {
       this.voxelsVersion++;
     }
@@ -2223,10 +1995,8 @@ export class WaterEngine {
     let waterVol = 0;
     let iceVol = 0;
     for (let i = 0; i < this.n * this.n; i++) {
-      if (!this.obstacle[i]) {
-        waterVol += this.water[i] + this.groundwater[i];
-        iceVol += this.ice[i];
-      }
+      waterVol += this.water[i] + this.groundwater[i];
+      iceVol += this.ice[i];
     }
     return waterVol * cellArea * config.waterDensity + iceVol * cellArea * 917 + this.evaporatedMassKg;
   }
@@ -2254,6 +2024,7 @@ export class WaterEngine {
       this.sedimentTmp.byteLength +
       this.ice.byteLength +
       this.obstacle.byteLength +
+      this.obstacleTop.byteLength +
       this.voxels.byteLength +
       this.prevVoxels.byteLength;
 
@@ -2291,6 +2062,7 @@ export class WaterEngine {
     const h = this.water[idx];
     const gw = this.groundwater[idx];
     const b = this.terrain[idx];
+    const effBed = this.getEffectiveBed(idx);
     const analyticalPressureKpa = (config.waterDensity * config.gravity * h) / 1000;
     const velocityMs = Math.hypot(this.velX[idx], this.velZ[idx]);
     const dynamicPressureKpa = (0.5 * config.waterDensity * velocityMs * velocityMs) / 1000;
@@ -2315,7 +2087,7 @@ export class WaterEngine {
       waterDepth: h,
       groundwaterDepth: gw,
       terrainHeight: b,
-      surfaceElevation: b + h,
+      surfaceElevation: effBed + h,
       pressureKpa: analyticalPressureKpa,
       analyticalPressureKpa,
       dynamicPressureKpa,
@@ -2347,6 +2119,7 @@ export class WaterEngine {
     let maxWave = 0;
     let sumVel = 0;
     let maxVel = 0;
+    let maxFroude = 0;
     let maxPressure = 0;
     let sumVort = 0;
     let sumSed = 0;
@@ -2361,7 +2134,6 @@ export class WaterEngine {
     let hasNaN = false;
 
     for (let i = 0; i < len; i++) {
-      if (this.obstacle[i]) continue;
       const h = this.water[i];
       const gw = this.groundwater[i];
       gwVol += gw * cellArea;
@@ -2376,20 +2148,25 @@ export class WaterEngine {
       if (h > 0.008) {
         wetCount++;
         sumDepth += h;
-        const elev = this.terrain[i] + h;
+        const effBed = this.getEffectiveBed(i);
+        const elev = effBed + h;
         if (elev > maxWave) maxWave = elev;
         const pKpa = (config.waterDensity * config.gravity * h) / 1000;
         if (pKpa > maxPressure) maxPressure = pKpa;
         const v2 = this.velX[i] * this.velX[i] + this.velZ[i] * this.velZ[i];
         const v = Math.sqrt(v2);
         if (v > maxVel) maxVel = v;
+        if (h >= 0.03) {
+          const fr = v / Math.sqrt(Math.max(0.04, config.gravity * h));
+          if (fr > maxFroude) maxFroude = fr;
+        }
         sumVel += v;
         sumVort += Math.abs(this.vorticity[i]);
         const cellMass = config.waterDensity * h * cellArea;
         pxSum += cellMass * this.velX[i];
         pzSum += cellMass * this.velZ[i];
         kineticE += 0.5 * cellMass * v2;
-        potentialE += cellMass * config.gravity * (this.terrain[i] + 0.5 * h);
+        potentialE += cellMass * config.gravity * (effBed + 0.5 * h);
         if (this.ice[i] > 0.03) frozenCells++;
       }
       sumSed += this.sediment[i] * cellArea * 2650;
@@ -2488,6 +2265,38 @@ export class WaterEngine {
       : (n - 1) * (n - 1) * 2;
     const terrainTris = (n - 1) * (n - 1) * 2;
 
+    const effectiveMaxFroude = isParticleSolver(config.solverMode)
+      ? conservation.maxVelocityMs / Math.sqrt(Math.max(0.04, config.gravity * Math.max(0.05, avgDepth)))
+      : maxFroude;
+
+    const molForSound = computeMolecularDensityState({
+      waterDensityKgM3: config.waterDensity,
+      temperatureC: config.temperatureC,
+      pressureKpa: analytical.hydrostaticPressureAtProbeKpa,
+    });
+
+    const impact = isParticleSolver(config.solverMode)
+      ? computePointHydrodynamicImpact({
+          waterDensityKgM3: config.waterDensity,
+          gravityMs2: config.gravity,
+          depthM: Math.max(0.15, avgDepth),
+          velocityMs: conservation.maxVelocityMs,
+          frontWidthM: 3.2,
+          steepness: Math.min(1.5, conservation.maxVelocityMs * 0.25),
+          pureSoundSpeedMs: molForSound.speedOfSoundMs,
+        })
+      : computeGridHydrodynamicImpact({
+          n: this.n,
+          dx: this.dx,
+          water: this.water,
+          velX: this.velX,
+          velZ: this.velZ,
+          obstacle: this.obstacle,
+          waterDensityKgM3: config.waterDensity,
+          gravityMs2: config.gravity,
+          pureSoundSpeedMs: molForSound.speedOfSoundMs,
+        });
+
     return {
       time: this.time,
       fps,
@@ -2505,6 +2314,8 @@ export class WaterEngine {
       evaporationRateLs: this.lastEvaporationLs,
       kineticEnergyJ: kineticE,
       triangles: waterTris + terrainTris,
+      maxFroude: effectiveMaxFroude,
+      impact,
       conservation,
       analytical,
       voxelStats: this.computeVoxelStats(),

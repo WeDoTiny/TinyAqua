@@ -16,6 +16,7 @@ struct FrameUniforms {
   flagsA: vec4<f32>,           // x = enableSsr, y = enableGtao, z = enablePcss, w = enableCaustics
   flagsB: vec4<f32>,           // x = enableVolFog, y = enableBloom, z = enableTaa, w = toneMap (0=AgX, 1=ACES)
   jitterExposure: vec4<f32>,   // x = jitterX, y = jitterY, z = exposure, w = cameraMoved
+  molOptics: vec4<f32>,        // x = ior, y = F0, z = opticalAbsorptionScale, w = capillaryTensionScale
 };
 `;
 
@@ -290,6 +291,9 @@ ${COMMON_MATH_WGSL}
 @group(0) @binding(1) var simField0: texture_2d<f32>; // (terrain, waterDepth, velX, velZ)
 @group(0) @binding(2) var simField1: texture_2d<f32>; // (vorticity, sediment, ice, wetness)
 @group(0) @binding(3) var shadowTex: texture_depth_2d;
+@group(0) @binding(4) var pbrAlbedoArray: texture_2d_array<f32>;
+@group(0) @binding(5) var pbrNormalRoughArray: texture_2d_array<f32>;
+@group(0) @binding(6) var pbrSampler: sampler;
 
 struct VertexIn {
   @location(0) pos: vec3<f32>,
@@ -321,6 +325,10 @@ struct FragOut {
   @location(0) color: vec4<f32>,
   @location(1) normalRough: vec4<f32>,
 };
+
+fn srgbToLinear(c: vec3<f32>) -> vec3<f32> {
+  return pow(max(c, vec3<f32>(0.0001)), vec3<f32>(2.2));
+}
 
 // Real refracted caustics computed from live water surface height & curvature
 fn computeWaterCaustics(uv: vec2<f32>, waterDepth: f32, time: f32, gridN: f32) -> f32 {
@@ -359,39 +367,63 @@ fn fs_main(in: VsOut) -> FragOut {
   let V = normalize(u.cameraPosTime.xyz - in.worldPos);
   let L = normalize(u.sunDirIntensity.xyz);
   let geomN = normalize(in.worldNorm);
-
-  // Parallax Occlusion Mapping (POM) micro-relief on terrain bed/rock
-  let tangentView = V.xz / max(abs(V.y), 0.35);
-  var pomUv = in.worldPos.xz * 1.45;
-  let hPom = fbm3(pomUv);
-  pomUv -= tangentView * (0.5 - hPom) * 0.032;
-
-  // Procedural micro-normal from POM height field
-  let e = 0.025;
-  let h0 = fbm3(pomUv);
-  let hx = fbm3(pomUv + vec2<f32>(e, 0.0));
-  let hz = fbm3(pomUv + vec2<f32>(0.0, e));
-  let microN = normalize(vec3<f32>((h0 - hx) * 1.6, 1.0, (h0 - hz) * 1.6));
-  let N = normalize(geomN + vec3<f32>(microN.x, 0.0, microN.z) * 0.32);
-
-  // Natural geological riverbed / shoreline / wet gravel / rock strata albedo
   let slope = 1.0 - clamp(geomN.y, 0.0, 1.0);
-  let gravelCol = mix(vec3<f32>(0.34, 0.31, 0.26), vec3<f32>(0.48, 0.43, 0.35), h0);
-  let rockCol = mix(vec3<f32>(0.24, 0.25, 0.27), vec3<f32>(0.36, 0.35, 0.33), fbm3(pomUv * 2.1));
-  let sedCol = vec3<f32>(0.46, 0.39, 0.28);
 
-  var albedo = mix(gravelCol, rockCol, smoothstep(0.18, 0.55, slope));
-  albedo = mix(albedo, sedCol, clamp(sediment * 3.0, 0.0, 0.65));
+  // Photorealistic Alpine riverbed & granite rock PBR scan (Layer 1) with dual-scale anti-tiling UVs
+  let uvA = in.worldPos.xz * 0.34;
+  let rotUv = vec2<f32>(
+    in.worldPos.x * 0.80 - in.worldPos.z * 0.60,
+    in.worldPos.x * 0.60 + in.worldPos.z * 0.80
+  ) * 0.14 + vec2<f32>(0.37, 0.71);
 
-  // Wetness darkening (physical total internal reflection inside porous wet stone/sand)
-  albedo *= mix(1.0, 0.52, wetness);
-  var roughness = mix(0.84, 0.26, wetness);
+  let rockAlbA = srgbToLinear(textureSampleLevel(pbrAlbedoArray, pbrSampler, uvA, 1, 0.0).rgb);
+  let rockAlbB = srgbToLinear(textureSampleLevel(pbrAlbedoArray, pbrSampler, rotUv, 1, 0.0).rgb);
+  let rockNrA = textureSampleLevel(pbrNormalRoughArray, pbrSampler, uvA, 1, 0.0);
+  let rockNrB = textureSampleLevel(pbrNormalRoughArray, pbrSampler, rotUv, 1, 0.0);
 
-  // Frost/ice coating on cold shoreline
+  var albedo = mix(rockAlbA, rockAlbB, 0.36);
+  var tsN = normalize(mix(rockNrA.xyz * 2.0 - 1.0, rockNrB.xyz * 2.0 - 1.0, 0.32));
+  var baseRough = mix(rockNrA.w, rockNrB.w, 0.36);
+
+  // Crisp triplanar rock cliff projection on steep canyon walls (zero stretching)
+  let triBlend = smoothstep(0.18, 0.55, slope);
+  if (triBlend > 0.01) {
+    let uvSideX = in.worldPos.zy * 0.34;
+    let uvSideZ = in.worldPos.xy * 0.34;
+    let an = abs(geomN);
+    let sideW = an.x / max(an.x + an.z, 0.001);
+    let sideAlbX = srgbToLinear(textureSampleLevel(pbrAlbedoArray, pbrSampler, uvSideX, 1, 0.0).rgb);
+    let sideAlbZ = srgbToLinear(textureSampleLevel(pbrAlbedoArray, pbrSampler, uvSideZ, 1, 0.0).rgb);
+    let sideNrX = textureSampleLevel(pbrNormalRoughArray, pbrSampler, uvSideX, 1, 0.0);
+    let sideNrZ = textureSampleLevel(pbrNormalRoughArray, pbrSampler, uvSideZ, 1, 0.0);
+    let sideAlb = mix(sideAlbZ, sideAlbX, sideW) * 0.88;
+    let sideNr = mix(sideNrZ, sideNrX, sideW);
+    albedo = mix(albedo, sideAlb, triBlend);
+    tsN = normalize(mix(tsN, sideNr.xyz * 2.0 - 1.0, triBlend));
+    baseRough = mix(baseRough, sideNr.w, triBlend);
+  }
+
+  // Orthonormal tangent frame on terrain surface for photographic Sobel normal relief
+  let refUp = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(geomN.z) > 0.96);
+  let T = normalize(cross(refUp, geomN));
+  let B = normalize(cross(geomN, T));
+  let N = normalize(T * (tsN.x * 0.82) + B * (tsN.y * 0.82) + geomN * max(tsN.z, 0.25));
+
+  // Fine sediment silt deposition overlay
+  let sedCol = vec3<f32>(0.42, 0.35, 0.24);
+  albedo = mix(albedo, sedCol, clamp(sediment * 2.6, 0.0, 0.58));
+
+  // Wetness darkening (physical total internal reflection inside porous wet stone/gravel)
+  albedo *= mix(1.0, 0.50, wetness);
+  var roughness = clamp(mix(baseRough, 0.22, wetness), 0.14, 0.96);
+
+  // Photorealistic glacial ice coating on cold shoreline (Layer 5)
   if (ice > 0.02) {
-    let frost = clamp(ice * 3.0, 0.0, 0.8);
-    albedo = mix(albedo, vec3<f32>(0.76, 0.85, 0.92), frost);
-    roughness = mix(roughness, 0.22, frost);
+    let frost = clamp(ice * 3.0, 0.0, 0.82);
+    let iceAlb = srgbToLinear(textureSampleLevel(pbrAlbedoArray, pbrSampler, in.worldPos.xz * 0.45, 5, 0.0).rgb);
+    let iceNr = textureSampleLevel(pbrNormalRoughArray, pbrSampler, in.worldPos.xz * 0.45, 5, 0.0);
+    albedo = mix(albedo, iceAlb * 1.08, frost);
+    roughness = mix(roughness, clamp(iceNr.w, 0.08, 0.32), frost);
   }
 
   // Scientific Erosion Mode override
@@ -404,14 +436,18 @@ fn fs_main(in: VsOut) -> FragOut {
   let shadow = sampleShadowPCSS(shadowTex, in.worldPos, u.lightViewProj, u.flagsA.z);
   let sunRad = vec3<f32>(1.0, 0.95, 0.87) * u.sunDirIntensity.w * shadow;
 
-  // Underwater Beer-Lambert sunlight attenuation + animated caustics
+  // Underwater Beer-Lambert sunlight attenuation + chromatic R/G/B refractive caustics
   var underwaterTint = vec3<f32>(1.0);
-  var causticBoost = 0.0;
+  var causticRgb = vec3<f32>(0.0);
   if (waterDepth > 0.008) {
-    let sigmaA = vec3<f32>(0.45, 0.14, 0.065) + sediment * vec3<f32>(0.55, 0.42, 0.28);
-    underwaterTint = exp(-sigmaA * waterDepth * 1.15);
+    let sigmaA = vec3<f32>(0.44, 0.088, 0.036) + sediment * vec3<f32>(1.65, 2.05, 2.85);
+    underwaterTint = exp(-sigmaA * waterDepth * 0.95);
     if (u.flagsA.w > 0.5 && renderMode == 0) {
-      causticBoost = computeWaterCaustics(in.uv, waterDepth, u.cameraPosTime.w, gridN) * shadow;
+      let disp = vec2<f32>(0.0028, -0.0018);
+      let cR = computeWaterCaustics(in.uv + disp, waterDepth, u.cameraPosTime.w, gridN);
+      let cG = computeWaterCaustics(in.uv, waterDepth, u.cameraPosTime.w, gridN);
+      let cB = computeWaterCaustics(in.uv - disp, waterDepth, u.cameraPosTime.w, gridN);
+      causticRgb = vec3<f32>(cR * 1.04, cG * 1.00, cB * 1.10) * shadow;
     }
   }
 
@@ -420,10 +456,10 @@ fn fs_main(in: VsOut) -> FragOut {
   // Hemispherical sky IBL ambient
   let skyAmb = sampleAtmosphericSky(N, L, u.cameraPosTime.w, false);
   let groundAmb = vec3<f32>(0.14, 0.13, 0.12);
-  let ibl = mix(groundAmb, skyAmb, N.y * 0.5 + 0.5) * albedo * 0.34 * underwaterTint;
+  let ibl = mix(groundAmb, skyAmb, N.y * 0.5 + 0.5) * albedo * 0.38 * underwaterTint;
 
-  // Caustics energy projected onto submerged bed
-  let causticCol = vec3<f32>(0.92, 0.97, 1.0) * albedo * causticBoost * 1.35 * underwaterTint;
+  // Chromatic caustics energy projected onto submerged bed
+  let causticCol = albedo * causticRgb * 1.38 * underwaterTint;
 
   var col = direct + ibl + causticCol;
 
@@ -447,13 +483,17 @@ ${COMMON_MATH_WGSL}
 
 @group(0) @binding(0) var<uniform> u: FrameUniforms;
 @group(0) @binding(1) var shadowTex: texture_depth_2d;
+@group(0) @binding(2) var pbrAlbedoArray: texture_2d_array<f32>;
+@group(0) @binding(3) var pbrNormalRoughArray: texture_2d_array<f32>;
+@group(0) @binding(4) var pbrSampler: sampler;
 
 struct VertexIn {
   @location(0) pos: vec3<f32>,
   @location(1) norm: vec3<f32>,
   @location(2) instPosScale: vec4<f32>,    // xyz = center, w = scaleX
   @location(3) instScaleYZKind: vec4<f32>, // x = scaleY, y = scaleZ, z = roughness, w = metallic
-  @location(4) instColor: vec4<f32>,       // rgb = albedo, a = emissive
+  @location(4) instColor: vec4<f32>,       // rgb = albedo tint, a = emissive
+  @location(5) instMatMeta: vec4<f32>,     // x = pbrLayer (-1 untextured, 0..5), y = uvScale, z = normalStrength, w = unused
 };
 
 struct VsOut {
@@ -462,6 +502,7 @@ struct VsOut {
   @location(1) worldNorm: vec3<f32>,
   @location(2) albedo: vec3<f32>,
   @location(3) matParams: vec3<f32>, // x = roughness, y = metallic, z = emissive
+  @location(4) matMeta: vec3<f32>,   // x = pbrLayer, y = uvScale, z = normalStrength
 };
 
 @vertex
@@ -476,6 +517,7 @@ fn vs_main(v: VertexIn) -> VsOut {
   out.worldNorm = normalize(v.norm / max(vec3<f32>(sx, sy, sz), vec3<f32>(1e-4)));
   out.albedo = v.instColor.rgb;
   out.matParams = vec3<f32>(v.instScaleYZKind.z, v.instScaleYZKind.w, v.instColor.a);
+  out.matMeta = v.instMatMeta.xyz;
   var clip = u.viewProj * vec4<f32>(wp, 1.0);
   clip.x += u.jitterExposure.x * clip.w;
   clip.y += u.jitterExposure.y * clip.w;
@@ -490,15 +532,54 @@ struct FragOut {
 
 @fragment
 fn fs_main(in: VsOut) -> FragOut {
-  let N = normalize(in.worldNorm);
+  let geomN = normalize(in.worldNorm);
   let V = normalize(u.cameraPosTime.xyz - in.worldPos);
   let L = normalize(u.sunDirIntensity.xyz);
-  let roughness = clamp(in.matParams.x, 0.06, 0.96);
+  var roughness = clamp(in.matParams.x, 0.06, 0.96);
   let metallic = clamp(in.matParams.y, 0.0, 1.0);
+  var N = geomN;
+  var albedo = in.albedo;
 
-  // Subtle surface grain on concrete/stone obstacles
-  let grain = vnoise(in.worldPos.xz * 4.5 + in.worldPos.y * 3.1);
-  let albedo = in.albedo * (0.92 + 0.14 * grain);
+  let matLayer = i32(round(in.matMeta.x));
+  if (matLayer >= 0) {
+    let layerIdx = clamp(matLayer, 0, 5);
+    let uvScale = max(in.matMeta.y, 0.05);
+    let normalStr = clamp(in.matMeta.z, 0.0, 1.6);
+
+    // Box-face world-space UV projection + orthonormal tangent frame (zero UV stretching on dams, walls, decks)
+    let an = abs(geomN);
+    var uv: vec2<f32>;
+    var T: vec3<f32>;
+    var B: vec3<f32>;
+    if (an.x >= an.y && an.x >= an.z) {
+      let sgn = select(-1.0, 1.0, geomN.x >= 0.0);
+      uv = in.worldPos.zy * uvScale;
+      T = vec3<f32>(0.0, 0.0, sgn);
+      B = vec3<f32>(0.0, 1.0, 0.0);
+    } else if (an.y >= an.x && an.y >= an.z) {
+      let sgn = select(-1.0, 1.0, geomN.y >= 0.0);
+      uv = in.worldPos.xz * uvScale;
+      T = vec3<f32>(1.0, 0.0, 0.0);
+      B = vec3<f32>(0.0, 0.0, sgn);
+    } else {
+      let sgn = select(-1.0, 1.0, geomN.z >= 0.0);
+      uv = in.worldPos.xy * uvScale;
+      T = vec3<f32>(sgn, 0.0, 0.0);
+      B = vec3<f32>(0.0, 1.0, 0.0);
+    }
+
+    let texSrgb = textureSampleLevel(pbrAlbedoArray, pbrSampler, uv, layerIdx, 0.0).rgb;
+    let texLin = pow(max(texSrgb, vec3<f32>(0.0001)), vec3<f32>(2.2));
+    let nr = textureSampleLevel(pbrNormalRoughArray, pbrSampler, uv, layerIdx, 0.0);
+    let tsN = nr.xyz * 2.0 - 1.0;
+
+    N = normalize(T * (tsN.x * normalStr) + B * (tsN.y * normalStr) + geomN * max(tsN.z, 0.2));
+    albedo = texLin * in.albedo;
+    roughness = clamp(nr.w * 0.82 + roughness * 0.18, 0.08, 0.96);
+  } else {
+    let grain = vnoise(in.worldPos.xz * 4.5 + in.worldPos.y * 3.1);
+    albedo = in.albedo * (0.94 + 0.10 * grain);
+  }
 
   let shadow = sampleShadowPCSS(shadowTex, in.worldPos, u.lightViewProj, u.flagsA.z);
   let sunRad = vec3<f32>(1.0, 0.95, 0.87) * u.sunDirIntensity.w * shadow;
@@ -507,8 +588,8 @@ fn fs_main(in: VsOut) -> FragOut {
   let R = reflect(-V, N);
   let envRefl = sampleAtmosphericSky(R, L, u.cameraPosTime.w, false);
   let F = fresnelSchlick(max(dot(N, V), 0.0), mix(vec3<f32>(0.04), albedo, metallic));
-  let skyDiff = sampleAtmosphericSky(N, L, u.cameraPosTime.w, false) * albedo * (1.0 - metallic) * 0.30;
-  let specEnv = envRefl * F * (1.0 - roughness * 0.72) * 0.55;
+  let skyDiff = sampleAtmosphericSky(N, L, u.cameraPosTime.w, false) * albedo * (1.0 - metallic) * 0.34;
+  let specEnv = envRefl * F * (1.0 - roughness * 0.72) * 0.58;
   let emissive = albedo * in.matParams.z;
 
   var out: FragOut;
@@ -693,10 +774,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   let sim1 = sampleSimBilinear(simField1, in.uv, gridN);
   let depth = sim0.y;
   let ice = sim1.z;
-  if (depth < 0.004 && ice < 0.01) {
-    discard;
-  }
-
   let vel = vec2<f32>(sim0.z, sim0.w);
   let speed = length(vel);
   let vort = abs(sim1.x);
@@ -707,64 +784,124 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   let renderMode = i32(round(u.envParams.w));
   let time = u.cameraPosTime.w;
 
+  // Compute all screen-space derivatives strictly in uniform control flow BEFORE any discard or non-uniform branch
+  let fwXZ = fwidth(in.worldPos.xz);
+  let fwDepth = fwidth(depth + ice);
+  let windDir = vec2<f32>(cos(windAng), sin(windAng));
+  let iceFrac = clamp(ice * 4.5 + select(0.0, 0.85, tempC <= 0.0 && depth > 0.02), 0.0, 1.0);
+  let microFade = 1.0 - smoothstep(0.032, 0.20, max(fwXZ.x, fwXZ.y));
+  let capMod = clamp(1.10 / max(0.75, u.molOptics.w), 0.72, 1.30);
+  let microN = capillaryMicroNormal(in.worldPos.xz, vel, windDir, windSpd, time);
+  let macroN = normalize(in.worldNorm);
+  let microWeight = 0.52 * microFade * capMod;
+  let N = normalize(mix(
+    normalize(vec3<f32>(macroN.x + microN.x * microWeight, max(macroN.y, 0.28), macroN.z + microN.z * microWeight)),
+    normalize(vec3<f32>(macroN.x * 0.45 + microN.x * 0.12 * microFade, 1.0, macroN.z * 0.45 + microN.z * 0.12 * microFade)),
+    iceFrac
+  ));
+  let dNdx = dpdx(N);
+  let dNdy = dpdy(N);
+  let normVar = clamp(dot(dNdx, dNdx) + dot(dNdy, dNdy), 0.0, 0.45);
+
+  if (depth < 0.004 && ice < 0.01) {
+    discard;
+  }
+
   let dim = vec2<f32>(textureDimensions(sceneLitTex));
   let screenUv = in.clipPos.xy / dim;
 
-  // Scientific scalar visualization modes (crisp, readable overlays)
+  // Scientific scalar visualization modes (crisp, readable overlays with 0.25m elevation isolines)
+  let elevFrac = fract(in.worldPos.y * 4.0);
+  let elevContour = 1.0 - smoothstep(0.0, 0.055, min(elevFrac, 1.0 - elevFrac));
   if (renderMode == 2) {
     // Pressure P = rho*g*h (0..18 kPa)
     let pNorm = clamp(depth / 1.8, 0.0, 1.0);
-    let col = mix(vec3<f32>(0.08, 0.32, 0.68), vec3<f32>(0.92, 0.32, 0.14), pNorm);
-    return vec4<f32>(col, 0.92);
+    var col = mix(vec3<f32>(0.08, 0.32, 0.68), vec3<f32>(0.92, 0.32, 0.14), pNorm);
+    col = mix(col, vec3<f32>(0.92, 0.97, 1.0), elevContour * 0.28);
+    return vec4<f32>(col, 0.93);
   }
   if (renderMode == 3) {
     // Velocity |v| (0..4.5 m/s)
     let vNorm = clamp(speed / 4.5, 0.0, 1.0);
-    let col = mix(vec3<f32>(0.06, 0.22, 0.45), vec3<f32>(0.18, 0.88, 0.62), vNorm);
-    return vec4<f32>(col, 0.92);
+    var col = mix(vec3<f32>(0.06, 0.22, 0.45), vec3<f32>(0.18, 0.88, 0.62), vNorm);
+    col = mix(col, vec3<f32>(0.90, 0.98, 0.96), elevContour * 0.26);
+    return vec4<f32>(col, 0.93);
+  }
+  if (renderMode == 6) {
+    // NASA Froude Number & Hydraulic Shock visualization (Fr = |v| / sqrt(g * h))
+    let fr = speed / sqrt(max(0.04, 9.81 * max(depth, 0.005)));
+    let subT = clamp(fr / 0.85, 0.0, 1.0);
+    let supT = clamp((fr - 1.0) / 1.25, 0.0, 1.0);
+    var col = mix(vec3<f32>(0.04, 0.15, 0.36), vec3<f32>(0.07, 0.68, 0.84), subT);
+    if (fr >= 0.85) {
+      let transCol = mix(vec3<f32>(0.07, 0.68, 0.84), vec3<f32>(0.96, 0.62, 0.14), clamp((fr - 0.85) / 0.30, 0.0, 1.0));
+      let superCol = mix(vec3<f32>(0.96, 0.62, 0.14), vec3<f32>(0.92, 0.16, 0.22), supT);
+      col = select(superCol, transCol, fr < 1.15);
+    }
+    // Critical transition shock isoline at Fr = 1.0
+    let critBand = exp(-pow((fr - 1.0) / 0.095, 2.0));
+    col = mix(col, vec3<f32>(0.94, 0.99, 1.0), critBand * 0.88);
+    // Subtle 0.25m free-surface elevation contours
+    col = mix(col, vec3<f32>(0.85, 0.95, 1.0), elevContour * 0.24);
+    let alpha = smoothstep(0.004, 0.035, depth + ice) * 0.95;
+    return vec4<f32>(col, alpha);
+  }
+  if (renderMode == 7) {
+    // Molecular number density n (H2O / nm^3): ice drop (~30.7) vs liquid (~33.4 + hydrostatic compression) vs vapor (~0.02)
+    let isIce = clamp(select(0.0, 1.0, tempC <= 0.0) + smoothstep(0.03, 0.14, ice), 0.0, 1.0);
+    let isVap = smoothstep(97.0, 101.0, tempC);
+    let hydroBoost = clamp(depth * 0.35 + speed * 0.08, 0.0, 1.0);
+    let baseCol = mix(vec3<f32>(0.06, 0.22, 0.62), vec3<f32>(0.12, 0.78, 0.90), hydroBoost);
+    let iceHex = 0.5 + 0.5 * sin(in.worldPos.x * 16.0) * cos(in.worldPos.z * 16.0);
+    let iceCol = mix(vec3<f32>(0.58, 0.84, 0.98), vec3<f32>(0.88, 0.96, 1.0), iceHex * 0.45);
+    let vapCol = vec3<f32>(0.95, 0.56, 0.24);
+    var col = mix(baseCol, iceCol, isIce);
+    col = mix(col, vapCol, isVap);
+    col = mix(col, vec3<f32>(0.94, 0.99, 1.0), elevContour * 0.25);
+    let alpha = smoothstep(0.004, 0.035, depth + ice) * 0.94;
+    return vec4<f32>(col, alpha);
   }
 
   let V = normalize(u.cameraPosTime.xyz - in.worldPos);
   let L = normalize(u.sunDirIntensity.xyz);
-  let windDir = vec2<f32>(cos(windAng), sin(windAng));
-
-  // Combine real simulation mesh normal with advected capillary micro-ripples
-  let iceFrac = clamp(ice * 4.5 + select(0.0, 0.85, tempC <= 0.0 && depth > 0.02), 0.0, 1.0);
-  let microN = capillaryMicroNormal(in.worldPos.xz, vel, windDir, windSpd, time);
-  let macroN = normalize(in.worldNorm);
-  let N = normalize(mix(
-    normalize(vec3<f32>(macroN.x + microN.x * 0.55, max(macroN.y, 0.25), macroN.z + microN.z * 0.55)),
-    normalize(vec3<f32>(macroN.x * 0.45 + microN.x * 0.15, 1.0, macroN.z * 0.45 + microN.z * 0.15)),
-    iceFrac
-  ));
 
   let NdotV = max(dot(N, V), 0.001);
   let NdotL = max(dot(N, L), 0.0);
 
+  // Live Lorentz-Lorenz optical properties from molecular number density n
+  let waterIor = mix(max(u.molOptics.x, 1.05), 1.309, iceFrac);
+  let iorScale = clamp((waterIor - 1.0) / 0.333, 0.45, 1.65);
+  let optDensity = clamp(u.molOptics.z, 0.45, 1.85);
+
   // 1) True Snell Refraction + Chromatic Dispersion sampling opaque underwater sceneLit
-  let refrDir = refract(-V, N, 1.0 / 1.333);
-  let refrOffset = (refrDir.xz * clamp(depth, 0.02, 1.4) * 0.045) * (1.0 - iceFrac * 0.7);
-  let refrUvR = clamp(screenUv + refrOffset * 0.94, vec2<f32>(0.005), vec2<f32>(0.995));
-  let refrUvG = clamp(screenUv + refrOffset * 1.00, vec2<f32>(0.005), vec2<f32>(0.995));
-  let refrUvB = clamp(screenUv + refrOffset * 1.06, vec2<f32>(0.005), vec2<f32>(0.995));
+  let refrDir = refract(-V, N, 1.0 / waterIor);
+  let refrOffset = (refrDir.xz * clamp(depth, 0.02, 1.4) * 0.045 * iorScale) * (1.0 - iceFrac * 0.7);
+  let dispSpan = 0.06 * iorScale;
+  let refrUvR = clamp(screenUv + refrOffset * (1.0 - dispSpan), vec2<f32>(0.005), vec2<f32>(0.995));
+  let refrUvG = clamp(screenUv + refrOffset, vec2<f32>(0.005), vec2<f32>(0.995));
+  let refrUvB = clamp(screenUv + refrOffset * (1.0 + dispSpan), vec2<f32>(0.005), vec2<f32>(0.995));
   let bgCol = vec3<f32>(
     sampleSceneColorClamped(refrUvR, dim).r,
     sampleSceneColorClamped(refrUvG, dim).g,
     sampleSceneColorClamped(refrUvB, dim).b
   );
 
-  // 2) Beer-Lambert depth-dependent absorption + suspended sediment turbidity
-  let opticalDepth = depth / max(NdotV, 0.28);
-  let sigmaA = vec3<f32>(0.45, 0.14, 0.065) + sediment * vec3<f32>(0.55, 0.42, 0.28);
+  // 2) Exact Snell optical path + Pope & Fry (1997) Beer-Lambert absorption scaled by molecular density
+  let sinSqT = (1.0 - NdotV * NdotV) / (waterIor * waterIor);
+  let cosT = sqrt(max(0.18, 1.0 - sinSqT));
+  let opticalDepth = (depth / max(0.35, cosT)) * optDensity;
+  let sigmaA = vec3<f32>(0.44, 0.088, 0.036) + sediment * vec3<f32>(1.65, 2.05, 2.85);
   let transmittance = exp(-sigmaA * opticalDepth);
-  let deepScatterCol = mix(vec3<f32>(0.025, 0.11, 0.16), vec3<f32>(0.18, 0.17, 0.12), clamp(sediment * 2.5, 0.0, 0.8));
+  let shadow = sampleShadowPCSS(shadowTex, in.worldPos, u.lightViewProj, u.flagsA.z);
+  let densT = clamp((optDensity - 0.72) / 0.65, 0.0, 1.0);
+  let baseScatter = mix(vec3<f32>(0.012, 0.092, 0.128), vec3<f32>(0.003, 0.040, 0.068), densT);
+  let deepScatterCol = mix(baseScatter, vec3<f32>(0.16, 0.14, 0.09), clamp(sediment * 2.5, 0.0, 0.8)) * (0.28 + 0.72 * NdotL * shadow);
   var refractedCol = bgCol * transmittance + deepScatterCol * (vec3<f32>(1.0) - transmittance);
 
   // 3) Single-scattering Subsurface Scattering (SSS) through thin backlit wave crests
-  let shadow = sampleShadowPCSS(shadowTex, in.worldPos, u.lightViewProj, u.flagsA.z);
-  let backLight = pow(clamp(dot(V, -L + N * 0.42), 0.0, 1.0), 3.2);
+  let backLight = pow(clamp(dot(V, -L + N * 0.42), 0.0, 1.0), 3.4);
   let crestThin = smoothstep(0.05, 0.45, depth) * (1.0 - smoothstep(0.45, 1.8, depth)) * (0.35 + 0.65 * clamp(1.0 - macroN.y, 0.0, 1.0));
-  let sssCol = vec3<f32>(0.07, 0.34, 0.36) * backLight * crestThin * (0.4 + 0.6 * shadow) * u.sunDirIntensity.w;
+  let sssCol = vec3<f32>(0.02, 0.22, 0.26) * backLight * crestThin * (0.35 + 0.65 * shadow) * u.sunDirIntensity.w;
   refractedCol += sssCol;
 
   // 4) Hybrid Reflections: SSR ray-march + Parallax-Corrected HDRI Sky Probe fallback
@@ -775,19 +912,23 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     reflCol = mix(reflCol, ssr.rgb, ssr.a);
   }
 
-  // 5) Schlick Fresnel (n_water = 1.333 -> F0 = 0.02; n_ice = 1.309 -> F0 = 0.018)
-  let F0 = mix(0.02, 0.018, iceFrac);
+  // 5) Live Lorentz-Lorenz Schlick Fresnel (scales with molecular packing density)
+  let F0 = mix(clamp(u.molOptics.y, 0.008, 0.08), 0.0179, iceFrac);
   let fresnel = F0 + (1.0 - F0) * pow(1.0 - NdotV, 5.0);
 
-  // 6) Cook-Torrance GGX Microfacet Sun Glint (physical specular without mirror exaggeration)
+  // 6) Dual-lobe Cook-Torrance GGX Microfacet Sun Glitter + Kaplanyan-Hill Specular AA
   let H = normalize(V + L);
   let NdotH = max(dot(N, H), 0.0);
-  let waterRough = mix(0.045 + clamp(windSpd * 0.008, 0.0, 0.09), 0.24, iceFrac);
+  let aaRough2 = normVar * 0.55;
+  let baseRough = mix(0.028 + clamp(windSpd * 0.007, 0.0, 0.08), 0.24, iceFrac);
+  let waterRough = clamp(sqrt(baseRough * baseRough + aaRough2), 0.028, 0.55);
+  let sparkRough = clamp(sqrt(0.018 * 0.018 + aaRough2), 0.018, 0.45);
   let D = distributionGGX(NdotH, waterRough);
   let G = geometrySmith(NdotV, max(NdotL, 0.001), waterRough);
-  let sunGlint = vec3<f32>(1.0, 0.96, 0.88) * ((D * G * fresnel) / max(4.0 * NdotV * max(NdotL, 0.05), 0.05)) * NdotL * shadow * u.sunDirIntensity.w * 0.35;
+  let sparkle = distributionGGX(NdotH, sparkRough) * 0.040 * (1.0 - iceFrac);
+  let sunGlint = vec3<f32>(1.0, 0.96, 0.89) * (((D * G * fresnel) / max(4.0 * NdotV * max(NdotL, 0.05), 0.05)) * 0.40 + sparkle) * NdotL * shadow * u.sunDirIntensity.w;
 
-  var surfaceCol = mix(refractedCol, reflCol, clamp(fresnel * 0.92, 0.02, 0.90)) + sunGlint;
+  var surfaceCol = mix(refractedCol, reflCol, clamp(fresnel * 0.95, 0.02, 0.94)) + sunGlint;
 
   // 7) Water -> Ice Crystalline Phase Transition (parallax fracture lines + frost roughness)
   if (iceFrac > 0.01) {
@@ -798,13 +939,23 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     surfaceCol = mix(surfaceCol, iceLit, iceFrac * 0.86);
   }
 
-  // 8) Physically driven Foam & Whitecaps (vorticity, high speed, steep crests, shallow shoreline)
-  let foamNoise = fbm3(in.worldPos.xz * 3.8 - vel * time * 0.25);
-  let shoreFoam = smoothstep(0.14, 0.015, depth) * smoothstep(0.15, 0.85, speed + 0.25);
-  let turbFoam = smoothstep(0.55, 2.4, vort * 0.55 + speed * 0.42) * smoothstep(0.32, 0.72, foamNoise);
-  let crestFoam = smoothstep(0.12, 0.38, 1.0 - macroN.y) * smoothstep(0.35, 0.75, foamNoise);
-  let foamMask = clamp((shoreFoam * 0.55 + turbFoam * 0.75 + crestFoam * 0.5) * (1.0 - iceFrac * 0.8), 0.0, 0.88);
-  let foamCol = vec3<f32>(0.91, 0.93, 0.95) * (0.42 + 0.58 * NdotL * shadow);
+  // 8) Dual-phase Flow-Advected Lacy Foam & Whitecaps (bounded advection prevents UV stretching)
+  let flowClamped = clamp(vel, vec2<f32>(-2.8), vec2<f32>(2.8)) * 0.45;
+  let fPhaseA = fract(time * 0.32);
+  let fPhaseB = fract(time * 0.32 + 0.5);
+  let fBlend = abs(2.0 * fPhaseA - 1.0);
+  let foamA = fbm3((in.worldPos.xz - flowClamped * fPhaseA) * 4.2);
+  let foamB = fbm3((in.worldPos.xz - flowClamped * fPhaseB) * 4.2 + vec2<f32>(11.7, 5.3));
+  let foamNoise = mix(foamA, foamB, fBlend);
+  let foamFine = fbm3((in.worldPos.xz - flowClamped * fPhaseA * 0.6) * 11.5);
+  let lacyFoam = smoothstep(0.36, 0.74, foamNoise * 0.72 + foamFine * 0.28);
+  let shoreFoam = smoothstep(0.12, 0.015, depth) * smoothstep(0.12, 0.85, speed + 0.22) * smoothstep(0.24, 0.68, foamNoise);
+  let turbFoam = smoothstep(0.55, 2.35, vort * 0.55 + speed * 0.42) * lacyFoam;
+  let froudeVal = speed / sqrt(max(0.04, 9.81 * max(depth, 0.005)));
+  let jumpFoam = smoothstep(0.88, 1.55, froudeVal) * lacyFoam;
+  let crestFoam = smoothstep(0.13, 0.38, 1.0 - macroN.y) * lacyFoam;
+  let foamMask = clamp((shoreFoam * 0.48 + turbFoam * 0.72 + jumpFoam * 0.68 + crestFoam * 0.46) * (1.0 - iceFrac * 0.8), 0.0, 0.88);
+  let foamCol = vec3<f32>(0.93, 0.96, 0.99) * (0.42 + 0.58 * NdotL * shadow);
   surfaceCol = mix(surfaceCol, foamCol, foamMask);
 
   // Subtle hot-water surface steam haze when T >= 86°C
@@ -813,8 +964,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     surfaceCol = mix(surfaceCol, vec3<f32>(0.86, 0.89, 0.92), steamAmt * 0.55);
   }
 
-  // Smooth shoreline alpha feathering (prevents hard dry-cell stair-stepping)
-  let alpha = smoothstep(0.004, 0.045, depth + ice);
+  // Smooth fwidth-aware shoreline alpha feathering (prevents hard dry-cell stair-stepping)
+  let alpha = smoothstep(0.004, max(0.042, 0.004 + fwDepth * 1.65), depth + ice);
   return vec4<f32>(surfaceCol, alpha);
 }
 `;
@@ -888,7 +1039,7 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
   return out;
 }
 
-// AgX Tone Mapping (photographic highlight desaturation, zero neon clipping)
+// AgX Tone Mapping (Khronos / Blender / Three.js r188 Rec.2020 reference with EOTF linearization)
 fn agxDefaultContrastApprox(x: vec3<f32>) -> vec3<f32> {
   let x2 = x * x;
   let x4 = x2 * x2;
@@ -896,34 +1047,72 @@ fn agxDefaultContrastApprox(x: vec3<f32>) -> vec3<f32> {
 }
 
 fn toneMapAgX(val_in: vec3<f32>) -> vec3<f32> {
-  let agxMat = mat3x3<f32>(
-    vec3<f32>(0.842479062253094, 0.0423282422610123, 0.0423756549057051),
-    vec3<f32>(0.0784335999999992, 0.878468636469772, 0.0784336),
-    vec3<f32>(0.0792237451477643, 0.0791661274605434, 0.879142973793104)
+  // Column-major matrices matching Three.js r188 AgXToneMapping (Linear sRGB <-> Linear Rec.2020)
+  let srgbToRec2020 = mat3x3<f32>(
+    vec3<f32>(0.6274, 0.0691, 0.0164),
+    vec3<f32>(0.3293, 0.9195, 0.0880),
+    vec3<f32>(0.0433, 0.0113, 0.8956)
   );
-  let agxMatInv = mat3x3<f32>(
-    vec3<f32>(1.19687900512017, -0.0528968517574562, -0.0529716355144438),
-    vec3<f32>(-0.0980208811401368, 1.15190312990417, -0.0980434501171241),
-    vec3<f32>(-0.0990297440797205, -0.0989611768448433, 1.15107367264116)
+  let rec2020ToSrgb = mat3x3<f32>(
+    vec3<f32>(1.6605, -0.1246, -0.0182),
+    vec3<f32>(-0.5876, 1.1329, -0.1006),
+    vec3<f32>(-0.0728, -0.0083, 1.1187)
+  );
+  let agxInset = mat3x3<f32>(
+    vec3<f32>(0.856627153315983, 0.137318972929847, 0.11189821299995),
+    vec3<f32>(0.0951212405381588, 0.761241990602591, 0.0767994186031903),
+    vec3<f32>(0.0482516061458583, 0.101439036467562, 0.811302368396859)
+  );
+  let agxOutset = mat3x3<f32>(
+    vec3<f32>(1.1271005818144368, -0.1413297634984383, -0.14132976349843826),
+    vec3<f32>(-0.11060664309660323, 1.157823702216272, -0.11060664309660294),
+    vec3<f32>(-0.016493938717834573, -0.016493938717834257, 1.2519364065950405)
   );
   let minEv = -12.47393;
   let maxEv = 4.026069;
-  var val = agxMat * max(val_in, vec3<f32>(1e-6));
-  val = clamp(log2(val), vec3<f32>(minEv), vec3<f32>(maxEv));
-  val = (val - minEv) / (maxEv - minEv);
+  var val = srgbToRec2020 * max(val_in, vec3<f32>(0.0));
+  val = agxInset * val;
+  val = max(val, vec3<f32>(1e-10));
+  val = clamp((log2(val) - minEv) / (maxEv - minEv), vec3<f32>(0.0), vec3<f32>(1.0));
   val = agxDefaultContrastApprox(val);
-  val = agxMatInv * val;
+  val = agxOutset * val;
+  // Mandatory AgX EOTF linearization (agxDefaultContrastApprox outputs gamma-2.2 display space)
+  val = pow(max(val, vec3<f32>(0.0)), vec3<f32>(2.2));
+  val = rec2020ToSrgb * val;
   return clamp(val, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
-// ACES Filmic Tone Mapping (Narkowicz fit)
-fn toneMapACES(x: vec3<f32>) -> vec3<f32> {
-  let a = 2.51;
-  let b = 0.03;
-  let c = 2.43;
-  let d = 0.59;
-  let e = 0.14;
-  return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
+// ACES Filmic Tone Mapping (Stephen Hill / Three.js r188 RRT+ODT fit)
+fn rrtAndOdtFit(v: vec3<f32>) -> vec3<f32> {
+  let a = v * (v + 0.0245786) - 0.000090537;
+  let b = v * (0.983729 * v + 0.4329510) + 0.238081;
+  return a / b;
+}
+
+fn toneMapACES(val_in: vec3<f32>) -> vec3<f32> {
+  let acesIn = mat3x3<f32>(
+    vec3<f32>(0.59719, 0.07600, 0.02840),
+    vec3<f32>(0.35458, 0.90834, 0.13383),
+    vec3<f32>(0.04823, 0.01566, 0.83777)
+  );
+  let acesOut = mat3x3<f32>(
+    vec3<f32>(1.60475, -0.10208, -0.00327),
+    vec3<f32>(-0.53108, 1.10813, -0.07276),
+    vec3<f32>(-0.07367, -0.00605, 1.07602)
+  );
+  var col = max(val_in, vec3<f32>(0.0)) / 0.6;
+  col = acesIn * col;
+  col = rrtAndOdtFit(col);
+  col = acesOut * col;
+  return clamp(col, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+// Exact IEC 61966-2-1 Linear -> sRGB OETF
+fn linearToSrgb(c: vec3<f32>) -> vec3<f32> {
+  let lin = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+  let lo = lin * 12.92;
+  let hi = 1.055 * pow(max(lin, vec3<f32>(1e-6)), vec3<f32>(1.0 / 2.4)) - 0.055;
+  return select(hi, lo, lin <= vec3<f32>(0.0031308));
 }
 
 @fragment
@@ -951,7 +1140,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   // Thresholded subtle physical Bloom (only on bright HDR specular glints > 1.35, off in scalar modes)
   if (u.flagsB.y > 0.5 && renderMode == 0) {
     var bloom = vec3<f32>(0.0);
-    let offs = array<vec2<i32>, 8>(
+    var offs = array<vec2<i32>, 8>(
       vec2<i32>(2, 0), vec2<i32>(-2, 0), vec2<i32>(0, 2), vec2<i32>(0, -2),
       vec2<i32>(3, 3), vec2<i32>(-3, 3), vec2<i32>(3, -3), vec2<i32>(-3, -3)
     );
@@ -978,12 +1167,33 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     hdr = mix(hdr, hist, 0.35);
   }
 
-  // Exposure + Tone Mapping (AgX default or ACES Filmic)
-  let exposed = hdr * u.jitterExposure.z;
-  var mapped = select(toneMapAgX(exposed), toneMapACES(exposed), u.flagsB.w > 0.5);
+  // Edge-aware spatial FXAA luminance smoothing (eliminates diagonal Kantenflimmern on moving edges)
+  let cN = textureLoad(hdrColorTex, clamp(coord + vec2<i32>(0, -1), vec2<i32>(0), maxC), 0).rgb;
+  let cS = textureLoad(hdrColorTex, clamp(coord + vec2<i32>(0, 1), vec2<i32>(0), maxC), 0).rgb;
+  let cW = textureLoad(hdrColorTex, clamp(coord + vec2<i32>(-1, 0), vec2<i32>(0), maxC), 0).rgb;
+  let cE = textureLoad(hdrColorTex, clamp(coord + vec2<i32>(1, 0), vec2<i32>(0), maxC), 0).rgb;
+  let lumaW = vec3<f32>(0.2126, 0.7152, 0.0722);
+  let lC = dot(hdr, lumaW);
+  let lN = dot(cN, lumaW);
+  let lS = dot(cS, lumaW);
+  let lW = dot(cW, lumaW);
+  let lE = dot(cE, lumaW);
+  let lMin = min(lC, min(min(lN, lS), min(lW, lE)));
+  let lMax = max(lC, max(max(lN, lS), max(lW, lE)));
+  let lRange = lMax - lMin;
+  if (lRange > max(0.055, lMax * 0.16)) {
+    let avgCross = (cN + cS + cW + cE) * 0.25;
+    let lAvg = (lN + lS + lW + lE) * 0.25;
+    let subpix = clamp(abs(lAvg - lC) / max(lRange, 1e-4), 0.0, 1.0);
+    let blendAmt = smoothstep(0.15, 0.85, subpix) * 0.38;
+    hdr = mix(hdr, avgCross, blendAmt);
+  }
 
-  // sRGB OETF (linear -> display sRGB)
-  mapped = pow(clamp(mapped, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
-  return vec4<f32>(mapped, 1.0);
+  // Exposure + Tone Mapping (AgX default or ACES Filmic, both outputting Linear sRGB)
+  let exposed = hdr * u.jitterExposure.z;
+  let mapped = select(toneMapAgX(exposed), toneMapACES(exposed), u.flagsB.w > 0.5);
+
+  // Exact sRGB OETF (linear -> display sRGB)
+  return vec4<f32>(linearToSrgb(mapped), 1.0);
 }
 `;

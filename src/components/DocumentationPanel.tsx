@@ -309,6 +309,37 @@ export function DocumentationPanel({
           keine standortspezifische Feldmessung.
         </p>
       </section>
+
+      {/* Keyboard Shortcuts & Viewport Controls Reference */}
+      <section className="rounded-xl bg-slate-900/80 border border-slate-800 p-3 space-y-2">
+        <div className="flex items-center gap-1.5 text-xs font-bold text-slate-200">
+          <BookOpen size={14} className="text-cyan-400" />
+          <span>Bedienung &amp; Tastaturkürzel</span>
+        </div>
+        <div
+          className="grid grid-cols-2 gap-1.5 text-[10px]"
+          style={{ fontFamily: "'JetBrains Mono', monospace" }}
+        >
+          {[
+            ['Leertaste', 'Start / Pause'],
+            ['S', 'Einzelschritt (1/60 s)'],
+            ['R', 'Experiment zurücksetzen'],
+            ['F', 'Flutwelle auslösen'],
+            ['P', 'Live-Querschnitt (X/Z)'],
+            ['H', 'Kino-Vollbildmodus'],
+            ['1 – 8', '3D-Werkzeuge wählen'],
+            ['Maus 3', 'Kamera immer drehen'],
+          ].map(([keyLabel, desc]) => (
+            <div
+              key={keyLabel}
+              className="flex items-center justify-between gap-2 px-2 py-1 rounded bg-slate-950 border border-slate-800"
+            >
+              <span className="text-cyan-300 font-semibold">{keyLabel}</span>
+              <span className="text-slate-400 font-sans truncate">{desc}</span>
+            </div>
+          ))}
+        </div>
+      </section>
     </div>
   );
 }

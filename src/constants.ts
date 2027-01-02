@@ -474,6 +474,8 @@ export const RENDER_OPTIONS: Array<{
   { id: 'toon', label: 'Stilisiert (Toon)', origin: 'visual' },
   { id: 'pressure', label: 'Druck & Tiefe (kPa)', origin: 'measured' },
   { id: 'velocity', label: 'Strömung & Wirbel', origin: 'measured' },
+  { id: 'froude', label: 'Froude & Stoßwellen', origin: 'measured' },
+  { id: 'molecular', label: 'Moleküldichte (nm⁻³)', origin: 'measured' },
   { id: 'erosion', label: 'Erosion & Sediment', origin: 'measured' },
   { id: 'wireframe', label: 'Drahtgitter (LOD)', origin: 'measured' },
 ];
@@ -623,7 +625,7 @@ const validConfigShape = (raw: unknown): boolean => {
   if (![32,48,64,80,96].includes(cfg.gridSize as number) ||
       ![256,512,900,1400].includes(cfg.particleCount as number) ||
       !['swe','sph','pbf','flip','apic','mpm','gerstner'].includes(cfg.solverMode as string) ||
-      !['pbr','toon','pressure','velocity','erosion','wireframe'].includes(cfg.renderMode as string) ||
+      !['pbr','toon','pressure','velocity','froude','molecular','erosion','wireframe'].includes(cfg.renderMode as string) ||
       !['none','bridge','dam','sluice','pillars','harbor','channel'].includes(cfg.obstacleLayout as string)) return false;
   const ranges: Record<string,[number,number]> = {
     gravity:[0.1,100], waterDensity:[1,2000], viscosity:[0,1], surfaceTension:[0,1],

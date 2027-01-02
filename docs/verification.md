@@ -13,3 +13,13 @@ Environment: Linux, Node 24.24.0, npm 11.21.3.
 - Third-party licensing: lock inventory 213 entries (including optional platform-specific); webgl-constants MIT verified locally; LGPL/MPL transitive metadata recorded; exact model licensing/asset provenance and owner rights still require review.
 - Vite dev HTTP smoke: PASS (root HTML and transformed src/main.tsx served from loopback).
 - Bounded persisted state checks: 11/11 pass, including hostile allocation parameters; only standalone persistence validator changed.
+
+# Verification Update — 2026-12-31
+
+- TypeScript strict typecheck (`npm run lint` / `tsc --noEmit`): PASS (0 errors).
+- Production Vite 8.4.6 build (`npm run build`): PASS.
+- Deterministic unit tests (`npx tsx --test src/services/*.test.ts` covering `localScenarioParser`, `crossSectionSampler`, `ritterLabHelper`): PASS (6/6).
+- Bounded persisted state checks (`npm run test:storage`): PASS (11/11).
+- Headless Chromium interactive verification (Playwright on SwiftShader software WebGL, desktop 1440×900 and mobile 390×844): PASS (0 console errors; verified 3D viewport rendering, live X/Z cross-section drawer, camera presets, cinema mode, interactive 1D Ritter comparator & HydroWitness suite runner, offline scenario parser + procedural 3D relief, local PBR photo buttons, and non-overlapping HUD layout). No hardware GPU/WebGPU benchmark is claimed.
+- Scientific release gate (`npm run test:release`): unchanged **NO-GO** — numerical verification kernels (`validationSuite.ts`, `hydroWitness*.ts`) were not weakened or modified.
+

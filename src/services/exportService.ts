@@ -585,3 +585,33 @@ export async function downloadRecordedVideo(
   return res.isSuccess;
 }
 
+export async function downloadEngineTextFile(
+  filename: string,
+  content: string,
+  mimeType = 'text/plain',
+): Promise<boolean> {
+  const res = await Flow.download({
+    base64: utf8ToBase64(content),
+    mimeType,
+    filename,
+  });
+  return res.isSuccess;
+}
+
+export async function downloadEngineZipPackage(
+  zipFilename: string,
+  zipBytes: Uint8Array,
+): Promise<boolean> {
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < zipBytes.length; i += chunkSize) {
+    const slice = zipBytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode(...slice);
+  }
+  const res = await Flow.download({
+    base64: btoa(binary),
+    mimeType: 'application/zip',
+    filename: zipFilename,
+  });
+  return res.isSuccess;
+}

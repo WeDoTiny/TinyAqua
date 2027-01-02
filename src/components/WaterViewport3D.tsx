@@ -14,24 +14,56 @@ import {
 } from '../services/waterEngine';
 import {
   buildPerimeterSkirtGeometry,
-  createAsphaltTextures,
-  createConcreteTextures,
-  createIceTextures,
   createMistSpriteTexture,
-  createRockStrataTextures,
-  createSteelTextures,
+  createPlaceholderPbrSet,
   createWaterNormalTexture,
-  createWoodTextures,
   updatePerimeterSkirt,
+  upgradePbrSetFromImageUrl,
   type PbrTextureSet,
 } from '../services/proceduralTextures';
+import { PHOTOREALISTIC_PBR_MAP } from '../services/photorealisticPbrCatalog';
+import { getSkyPreset, type SkyPresetId } from '../services/skyAtmosphere';
+import {
+  computeLorentzLorenzIor,
+  computeMolecularDensityState,
+} from '../services/molecularDensity';
 import type { HandCursorState } from './LocalAiPanel';
 import type {
   ProbeData,
   SimulationConfig,
   TelemetrySample,
+  ToneMappingMode,
   ToolMode,
 } from '../types';
+
+export type CameraPresetId = 'iso' | 'top' | 'side' | 'closeup';
+
+const CAMERA_PRESETS: Record<
+  CameraPresetId,
+  { pos: [number, number, number]; target: [number, number, number] }
+> = {
+  iso: { pos: [8.8, 7.6, 9.2], target: [0, 0.35, 0] },
+  top: { pos: [0.01, 13.8, 0.2], target: [0, 0, 0] },
+  side: { pos: [0.1, 3.2, 12.6], target: [0, 0.55, 0] },
+  closeup: { pos: [5.4, 3.8, 5.6], target: [0, 0.4, 0] },
+};
+
+function detectSoftwareWebGL(): boolean {
+  if (typeof document === 'undefined') return false;
+  try {
+    const c = document.createElement('canvas');
+    const gl = c.getContext('webgl2') || c.getContext('webgl');
+    if (!gl) return false;
+    const ext = gl.getExtension('WEBGL_debug_renderer_info');
+    const renderer = ext
+      ? String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) ?? '')
+      : String(gl.getParameter(gl.RENDERER) ?? '');
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
+    return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(renderer);
+  } catch {
+    return false;
+  }
+}
 
 export type AiPhotoTexturePack = {
   terrain: PbrTextureSet | null;
@@ -55,6 +87,11 @@ type WaterSceneProps = {
   onTiltChange?: (tiltX: number, tiltZ: number) => void;
   handCursorRef?: React.MutableRefObject<HandCursorState>;
   aiTextures?: AiPhotoTexturePack;
+  cameraPreset?: CameraPresetId;
+  cameraPresetNonce?: number;
+  skyPreset?: SkyPresetId;
+  toneMapping?: ToneMappingMode;
+  isSoftwareGl?: boolean;
 };
 
 function computeFastNormals(
@@ -133,37 +170,64 @@ const GLSL_NOISE_LIB = /* glsl */ `
     return v;
   }
 
+  // Crisp cellular Voronoi ridge network for physically focused underwater solar caustics
+  float voronoiCaustic(vec2 p, float t) {
+    vec2 n = floor(p);
+    vec2 f = fract(p);
+    float f1 = 8.0;
+    for (int j = -1; j <= 1; j++) {
+      for (int i = -1; i <= 1; i++) {
+        vec2 g = vec2(float(i), float(j));
+        vec2 cell = n + g;
+        float h1 = hash21(cell);
+        float h2 = hash21(cell + vec2(37.2, 17.7));
+        vec2 o = 0.5 + 0.42 * sin(t * 1.15 + 6.2831 * vec2(h1, h2));
+        vec2 r = g + o - f;
+        float d = dot(r, r);
+        f1 = min(f1, d);
+      }
+    }
+    return sqrt(f1);
+  }
+
+  uniform vec3 uZenithCol;
+  uniform vec3 uMidSkyCol;
+  uniform vec3 uHorizonCol;
+  uniform vec3 uWarmHazeCol;
+  uniform vec3 uSunDiscCol;
+  uniform vec3 uCloudShadowCol;
+  uniform vec3 uCloudSunlitCol;
+
   vec3 sampleAtmosphereFast(vec3 dir, vec3 sunDir, float time, bool detailedClouds) {
     vec3 d = normalize(dir);
     float up = clamp(d.y, 0.0, 1.0);
-    float horizon = pow(1.0 - up, 3.8);
+    float horizon = pow(1.0 - up, 3.6);
 
-    // Photographic Rayleigh sky with warm luminous golden-cyan horizon
-    vec3 zenithCol = vec3(0.09, 0.30, 0.64);
-    vec3 midSkyCol = vec3(0.32, 0.59, 0.87);
-    vec3 horizonCol = vec3(0.82, 0.88, 0.94);
+    vec3 zenithCol = uZenithCol;
+    vec3 midSkyCol = uMidSkyCol;
+    vec3 horizonCol = uHorizonCol;
 
-    vec3 sky = mix(midSkyCol, zenithCol, pow(up, 0.58));
+    vec3 sky = mix(midSkyCol, zenithCol, pow(up, 0.56));
     sky = mix(sky, horizonCol, horizon);
 
-    // Warm Mie forward-scattering solar aureole & sun disk
+    // Warm Mie forward-scattering solar aureole & HDR sun disk
     float sunDot = max(dot(d, sunDir), 0.0);
-    vec3 warmHaze = vec3(1.0, 0.86, 0.68);
-    vec3 sunCol = vec3(1.0, 0.94, 0.82);
-    sky += warmHaze * pow(sunDot, 4.5) * 0.24 * (0.45 + 0.55 * horizon);
-    sky += sunCol * pow(sunDot, 72.0) * 0.95;
-    sky += sunCol * smoothstep(0.9986, 0.9997, sunDot) * 5.2;
+    vec3 warmHaze = uWarmHazeCol;
+    vec3 sunCol = uSunDiscCol;
+    sky += warmHaze * pow(sunDot, 4.2) * 0.42 * (0.45 + 0.55 * horizon);
+    sky += sunCol * pow(sunDot, 72.0) * 1.95;
+    sky += sunCol * smoothstep(0.9985, 0.9997, sunDot) * 16.0;
 
     if (d.y > 0.025) {
       vec2 cloudUv = d.xz / (d.y + 0.22) * 1.1 + vec2(time * 0.010, time * 0.004);
       float c = detailedClouds ? fbm(cloudUv * 1.4) : fbm2(cloudUv * 1.35);
       float cloudMask = smoothstep(0.46, 0.78, c) * smoothstep(0.025, 0.20, d.y);
-      vec3 cloudShadow = vec3(0.66, 0.74, 0.85);
-      vec3 cloudSunlit = mix(vec3(0.98, 0.97, 0.95), vec3(1.0, 0.93, 0.82), pow(sunDot, 2.5));
-      vec3 cloudCol = mix(cloudShadow, cloudSunlit, smoothstep(0.42, 0.76, c) * 0.75 + 0.25 * pow(sunDot, 1.5));
-      sky = mix(sky, cloudCol, cloudMask * 0.80);
+      vec3 cloudShadow = uCloudShadowCol;
+      vec3 cloudSunlit = mix(uCloudSunlitCol, warmHaze, pow(sunDot, 2.2) * 0.45) * 1.28;
+      vec3 cloudCol = mix(cloudShadow, cloudSunlit, smoothstep(0.42, 0.76, c) * 0.80 + 0.20 * pow(sunDot, 1.5));
+      sky = mix(sky, cloudCol, cloudMask * 0.84);
     } else {
-      sky = mix(horizonCol * 0.76, vec3(0.11, 0.16, 0.23), clamp(-d.y * 4.5, 0.0, 1.0));
+      sky = mix(horizonCol * 0.65, vec3(0.03, 0.05, 0.085), clamp(-d.y * 4.5, 0.0, 1.0));
     }
 
     return sky;
@@ -187,6 +251,8 @@ const SKY_FRAGMENT_SHADER = /* glsl */ `
   void main() {
     vec3 col = sampleAtmosphereFast(vDir, normalize(uSunDir), uTime, true);
     gl_FragColor = vec4(col, 1.0);
+    #include <tonemapping_fragment>
+    #include <colorspace_fragment>
   }
 `;
 
@@ -206,29 +272,35 @@ const FLOOR_FRAGMENT_SHADER = /* glsl */ `
   void main() {
     vec2 p = vWorldPos.xz;
     float dist = length(p);
-    // Subtle travertine/architectural slate studio floor with fine stone micro-grain
+    // Subtle travertine/architectural slate studio floor in linear radiance space
     float g1 = vnoise(p * 0.35);
     float g2 = vnoise(p * 2.2);
-    vec3 baseCol = mix(vec3(0.36, 0.41, 0.47), vec3(0.45, 0.49, 0.54), g1 * 0.65 + g2 * 0.35);
+    vec3 baseCol = mix(vec3(0.11, 0.145, 0.19), vec3(0.17, 0.205, 0.245), g1 * 0.65 + g2 * 0.35);
 
-    // Subtle architectural tile seams near the flume
-    vec2 grid = abs(fract(p * 0.25 + 0.5) - 0.5);
-    float seam = smoothstep(0.008, 0.022, min(grid.x, grid.y));
-    baseCol *= mix(0.88, 1.0, seam);
+    // Subtle architectural tile seams near the flume (fwidth-filtered to eliminate far-field moiré/shimmer)
+    vec2 gridUv = p * 0.25;
+    vec2 grid = abs(fract(gridUv + 0.5) - 0.5);
+    vec2 gridFw = fwidth(gridUv);
+    float seamFilter = max(0.018, max(gridFw.x, gridFw.y) * 1.75);
+    float seamDistFade = 1.0 - smoothstep(10.0, 26.0, dist);
+    float seam = mix(1.0, smoothstep(0.006, seamFilter, min(grid.x, grid.y)), seamDistFade);
+    baseCol *= mix(0.86, 1.0, seam);
 
     // Soft daylight gradient + warm sun reflection
     vec3 L = normalize(uSunDir);
     vec3 V = normalize(cameraPosition - vWorldPos);
     vec3 H = normalize(L + V);
-    float sheen = pow(max(H.y, 0.0), 22.0) * 0.16;
-    vec3 col = baseCol * (0.86 + 0.14 * g1) + vec3(1.0, 0.94, 0.84) * sheen;
+    float sheen = pow(max(H.y, 0.0), 22.0) * 0.20;
+    vec3 col = baseCol * (0.86 + 0.14 * g1) * mix(vec3(0.42, 0.48, 0.62), vec3(1.05, 1.02, 0.98), clamp(uHorizonCol.r * 0.7 + uHorizonCol.b * 0.3, 0.2, 1.0)) + uSunDiscCol * sheen;
 
     // Seamless radial atmospheric fade into the horizon sky
-    vec3 horizonHaze = vec3(0.74, 0.83, 0.91);
-    float fogT = smoothstep(11.0, 48.0, dist);
+    vec3 horizonHaze = uHorizonCol * 0.82;
+    float fogT = smoothstep(11.0, 46.0, dist);
     col = mix(col, horizonHaze, fogT);
 
     gl_FragColor = vec4(col, 1.0);
+    #include <tonemapping_fragment>
+    #include <colorspace_fragment>
   }
 `;
 
@@ -260,6 +332,8 @@ const TERRAIN_VERTEX_SHADER = /* glsl */ `
 const TERRAIN_FRAGMENT_SHADER = /* glsl */ `
   uniform float uTime;
   uniform vec3 uSunDir;
+  uniform float uWaterIor;
+  uniform float uOpticalDensity;
   uniform sampler2D uDetailMap;
   uniform sampler2D uNormalMap;
   varying vec3 vWorldPos;
@@ -271,13 +345,12 @@ const TERRAIN_FRAGMENT_SHADER = /* glsl */ `
 
   ${GLSL_NOISE_LIB}
 
-  // Crisp refractive caustic interference web (2 noise lookups total)
+  // Crisp dual-octave cellular Voronoi solar caustic network (focused bright filaments + dark troughs)
   float causticPattern(vec2 p, float t) {
-    float n1 = vnoise(p * 2.3 + vec2(t * 0.44, -t * 0.31));
-    float n2 = vnoise(p * 3.1 + vec2(-t * 0.36, t * 0.52));
-    float r1 = 1.0 - abs(n1 * 2.0 - 1.0);
-    float r2 = 1.0 - abs(n2 * 2.0 - 1.0);
-    return pow(clamp(r1 * r2, 0.0, 1.0), 2.8);
+    float c1 = voronoiCaustic(p * 1.45 + vec2(t * 0.24, -t * 0.18), t);
+    float c2 = voronoiCaustic(p * 2.35 + vec2(-t * 0.20, t * 0.27), t * 1.25 + 2.1);
+    float ridge = clamp(c1 * 0.72 + c2 * 0.46, 0.0, 1.0);
+    return pow(ridge, 4.2);
   }
 
   void main() {
@@ -286,23 +359,24 @@ const TERRAIN_FRAGMENT_SHADER = /* glsl */ `
     vec3 N0 = normalize(vNormal);
 
     vec2 uv = vWorldPos.xz;
-    // Dual-scale rotated UV sampling eliminates visible tiling while keeping crisp close-up cobbles
+    // Dual-scale rotated UV albedo breaks tiling while keeping micro normal crisp & fast
     vec2 pbrUvA = uv * 0.36;
     vec2 pbrUvB = mat2(0.8, -0.6, 0.6, 0.8) * uv * 0.14;
     vec3 detailColA = texture2D(uDetailMap, pbrUvA).rgb;
     vec3 detailColB = texture2D(uDetailMap, pbrUvB).rgb;
-    vec3 detailNrmA = texture2D(uNormalMap, pbrUvA).xyz * 2.0 - 1.0;
-    vec3 detailNrmB = texture2D(uNormalMap, pbrUvB).xyz * 2.0 - 1.0;
+    vec3 detailNrm = texture2D(uNormalMap, pbrUvA).xyz * 2.0 - 1.0;
+    vec3 detailCol = detailColA * 0.68 + detailColB * 0.32;
 
-    // Triplanar side-projected rock strata on steep cliffs (prevents vertical UV stretching)
+    // Triplanar side-projected rock strata on steep slopes
     float slope = 1.0 - clamp(N0.y, 0.0, 1.0);
     float triBlend = smoothstep(0.18, 0.48, slope);
-    vec2 cliffUv = vec2((vWorldPos.x + vWorldPos.z) * 0.24, vWorldPos.y * 0.55);
-    vec3 cliffCol = texture2D(uDetailMap, cliffUv).rgb;
-    vec3 cliffNrm = texture2D(uNormalMap, cliffUv).xyz * 2.0 - 1.0;
-
-    vec3 detailCol = mix(detailColA * 0.68 + detailColB * 0.32, cliffCol * 0.72 + detailColB * 0.28, triBlend);
-    vec3 detailNrm = normalize(mix(detailNrmA * 0.72 + detailNrmB * 0.28, cliffNrm, triBlend));
+    if (triBlend > 0.01) {
+      vec2 cliffUv = vec2((vWorldPos.x + vWorldPos.z) * 0.24, vWorldPos.y * 0.55);
+      vec3 cliffCol = texture2D(uDetailMap, cliffUv).rgb;
+      vec3 cliffNrm = texture2D(uNormalMap, cliffUv).xyz * 2.0 - 1.0;
+      detailCol = mix(detailCol, cliffCol * 0.72 + detailColB * 0.28, triBlend);
+      detailNrm = normalize(mix(detailNrm, cliffNrm, triBlend));
+    }
 
     float macro = vnoise(uv * 0.48);
     float micro = vnoise(uv * 3.1);
@@ -314,72 +388,80 @@ const TERRAIN_FRAGMENT_SHADER = /* glsl */ `
     float grassMask = smoothstep(0.28, 0.82, elev) * (1.0 - smoothstep(0.15, 0.33, slope)) * (1.0 - clamp(vWetness, 0.0, 1.0));
     float mossCrevice = smoothstep(0.15, 0.45, vWetness) * (1.0 - smoothstep(0.12, 0.32, vWaterDepth)) * smoothstep(0.42, 0.72, macro);
 
-    // Perturb surface normal with Sobel PBR normal map (crisp cobbles & cliff fractures, softer on grass)
+    // Perturb surface normal with Sobel PBR normal map
     float nrmStrength = mix(0.62, 0.26, grassMask) + rockMask * 0.32;
     vec3 N = normalize(N0 + vec3(detailNrm.x, 0.0, detailNrm.y) * nrmStrength);
 
-    // Photorealistic mineral riverbed cobbles, stratified granite cliff, organic alpine grass & wet moss
-    vec3 sandCol = mix(vec3(0.50, 0.43, 0.34), vec3(0.26, 0.22, 0.18), grain * 0.72 + macro * 0.28);
-    vec3 rockCol = mix(vec3(0.20, 0.21, 0.23), vec3(0.44, 0.41, 0.37), strata * 0.48 + grain * 0.52);
-    vec3 grassCol = mix(vec3(0.15, 0.24, 0.11), vec3(0.30, 0.38, 0.17), macro * 0.60 + micro * 0.40);
-    vec3 mossCol = vec3(0.12, 0.22, 0.09);
+    // Linear-space photorealistic riverbed cobbles, stratified granite, natural alpine grass & wet moss
+    vec3 photoBed = max(detailCol, vec3(0.002));
+    vec3 sandCol = mix(photoBed * vec3(1.12, 1.04, 0.92), vec3(0.16, 0.125, 0.088), macro * 0.22);
+    vec3 rockCol = mix(photoBed * vec3(0.92, 0.93, 0.95), vec3(0.13, 0.125, 0.118), strata * 0.25);
+    vec3 grassCol = mix(vec3(0.028, 0.075, 0.018), vec3(0.088, 0.145, 0.032), macro * 0.56 + micro * 0.44);
+    vec3 mossCol = vec3(0.024, 0.068, 0.016);
 
-    vec3 albedo = mix(sandCol, grassCol, grassMask * 0.84);
+    vec3 albedo = mix(sandCol, grassCol * mix(vec3(0.75), vec3(1.25), photoBed), grassMask * 0.84);
     albedo = mix(albedo, rockCol, rockMask);
-    albedo = mix(albedo, mossCol, mossCrevice * 0.42);
-    // Modulate biome albedo with photographic Voronoi pebble/rock micro-detail
-    albedo *= mix(vec3(0.66), vec3(1.34), detailCol);
+    albedo = mix(albedo, mossCol, mossCrevice * 0.38);
 
-    // Realistic capillary porous darkening on wet shoreline & riverbed
+    // Realistic capillary porous darkening on wet shoreline & submerged riverbed
     float wet = clamp(vWetness + smoothstep(0.0, 0.052, vWaterDepth), 0.0, 1.0);
-    albedo *= mix(1.0, 0.44, wet);
+    albedo *= mix(1.0, 0.52, wet);
 
-    // Multi-Bounce Global Illumination (Warm Golden Sun + Cool Sky SH + Warm Stone Bounce + Water Radiosity)
+    // Multi-Bounce Global Illumination (Linear HDR daylight rig)
     float NoL = max(dot(N, L), 0.0);
     float shadowSide = clamp(0.5 - 0.5 * dot(N, L), 0.0, 1.0);
 
-    vec3 sunLight = vec3(1.0, 0.92, 0.80) * NoL * 1.72;
+    vec3 sunLight = vec3(1.0, 0.91, 0.78) * NoL * 2.15;
     float skyVis = clamp(N.y * 0.5 + 0.5, 0.0, 1.0);
-    vec3 skyIrradiance = mix(vec3(0.26, 0.37, 0.50), vec3(0.45, 0.69, 0.95), pow(skyVis, 0.8)) * 0.58;
+    vec3 skyIrradiance = mix(vec3(0.12, 0.20, 0.32), vec3(0.28, 0.50, 0.84), pow(skyVis, 0.85)) * 0.52;
 
     float horizFactor = 1.0 - abs(N.y);
-    vec3 terrainBounce = vec3(0.54, 0.44, 0.31) * (0.22 + 0.42 * shadowSide) * (0.45 + 0.55 * horizFactor);
+    vec3 terrainBounce = vec3(0.26, 0.20, 0.13) * (0.20 + 0.38 * shadowSide) * (0.45 + 0.55 * horizFactor);
 
     float nearWater = smoothstep(0.55, 0.0, max(0.0, elev - 0.25)) * (1.0 - smoothstep(0.05, 0.25, vWaterDepth));
-    vec3 waterRadiosity = vec3(0.06, 0.48, 0.54) * nearWater * (0.35 + 0.65 * horizFactor) * 0.48;
+    vec3 waterRadiosity = vec3(0.03, 0.28, 0.34) * nearWater * (0.35 + 0.65 * horizFactor) * 0.35;
 
-    float cavityAo = clamp(0.48 + 0.24 * macro + 0.28 * grain, 0.36, 1.0);
+    float cavityAo = clamp(0.46 + 0.26 * macro + 0.28 * grain, 0.34, 1.0);
     float multiBounceAo = mix(cavityAo, sqrt(cavityAo), 0.45);
 
     vec3 indirectGI = (skyIrradiance + terrainBounce + waterRadiosity) * multiBounceAo;
     vec3 color = albedo * (sunLight * cavityAo + indirectGI);
 
-    // Glossy wet-rock Fresnel specular sheen along shoreline & damp stones
+    // Precompute screen-space derivatives in uniform control flow to avoid 2x2 quad shoreline artifacts
+    vec3 dNdxT = dFdx(N);
+    vec3 dNdyT = dFdy(N);
+    float nVarT = clamp(dot(dNdxT, dNdxT) + dot(dNdyT, dNdyT), 0.0, 0.5);
+    vec2 fwBed = fwidth(vWorldPos.xz);
+
+    // Glossy wet-rock Fresnel specular sheen along shoreline & damp stones (with Kaplanyan-Hill specular AA)
     if (wet > 0.05 && vWaterDepth < 0.035) {
       vec3 H = normalize(L + V);
+      float wetExp = mix(105.0, 22.0, clamp(nVarT * 2.6, 0.0, 1.0));
       float fres = 0.04 + 0.96 * pow(1.0 - max(dot(N, V), 0.0), 4.2);
-      float wetSpec = pow(max(dot(N, H), 0.0), 96.0) * wet * 0.85 * NoL;
-      color += vec3(1.0, 0.95, 0.86) * wetSpec + vec3(0.50, 0.72, 0.92) * fres * wet * 0.28;
+      float wetSpec = pow(max(dot(N, H), 0.0), wetExp) * wet * (0.95 / (1.0 + nVarT * 2.2)) * NoL;
+      color += vec3(1.0, 0.94, 0.84) * wetSpec + vec3(0.28, 0.52, 0.82) * fres * wet * 0.30;
     }
 
-    // Crisp underwater caustics with chromatic RGB optical dispersion along sun ray
-    if (vWaterDepth > 0.015) {
-      vec2 caustUv = vWorldPos.xz - L.xz / max(0.32, L.y) * vWaterDepth * 0.62;
-      float disp = clamp(vWaterDepth * 0.045, 0.012, 0.055);
-      float cR = causticPattern(caustUv + vec2(disp, -disp * 0.5), uTime);
+    // Crisp Voronoi underwater solar caustics with Lorentz-Lorenz IOR dispersion & fwidth anti-aliasing
+    if (vWaterDepth > 0.012) {
+      float iorRatio = clamp((uWaterIor - 1.0) / 0.333, 0.45, 1.65);
+      float caustAa = 1.0 - smoothstep(0.05, 0.24, max(fwBed.x, fwBed.y));
+      vec2 caustUv = vWorldPos.xz - (L.xz / max(0.35, L.y)) * vWaterDepth * (0.48 * iorRatio);
+      float disp = clamp(vWaterDepth * 0.038 * iorRatio, 0.009, 0.062);
+      float cR = causticPattern(caustUv + vec2(disp, -disp * 0.45), uTime);
       float cG = causticPattern(caustUv, uTime);
-      float cB = causticPattern(caustUv - vec2(disp, -disp * 0.5), uTime);
-      vec3 caustics = vec3(cR * 0.96, cG * 1.08, cB * 1.24);
+      float cB = causticPattern(caustUv - vec2(disp, -disp * 0.45), uTime);
+      vec3 caustics = vec3(cR * 0.98, cG * 1.04, cB * 1.14) * caustAa;
 
-      float clarity = exp(-vWaterDepth * 0.56) * clamp(1.0 - vSediment * 10.5, 0.0, 1.0) * clamp(1.0 - vIce * 3.5, 0.0, 1.0);
-      float fadeIn = smoothstep(0.015, 0.072, vWaterDepth);
-      color += caustics * vec3(0.86, 1.0, 1.08) * clarity * fadeIn * (0.48 + 0.90 * NoL) * 1.85;
-
-      vec3 bedTint = exp(-vec3(0.40, 0.125, 0.052) * vWaterDepth);
-      color *= mix(vec3(1.0), bedTint, 0.56);
+      float clarity = exp(-vWaterDepth * 0.46 * uOpticalDensity) * clamp(1.0 - vSediment * 9.5, 0.0, 1.0) * clamp(1.0 - vIce * 3.5, 0.0, 1.0);
+      float fadeIn = smoothstep(0.012, 0.068, vWaterDepth);
+      // Scale caustics by sunlit riverbed albedo so dark crevices stay grounded and sunlit cobbles dance
+      color += (albedo * 0.65 + vec3(0.18)) * caustics * vec3(1.0, 0.98, 0.94) * clarity * fadeIn * (0.42 + 0.95 * NoL) * 3.1;
     }
 
     gl_FragColor = vec4(color, 1.0);
+    #include <tonemapping_fragment>
+    #include <colorspace_fragment>
   }
 `;
 
@@ -388,6 +470,7 @@ const WATER_VERTEX_SHADER = /* glsl */ `
   attribute float aFoam;
   attribute float aSediment;
   attribute float aIce;
+  attribute vec2 aVel;
 
   varying vec3 vWorldPos;
   varying vec3 vNormal;
@@ -395,6 +478,7 @@ const WATER_VERTEX_SHADER = /* glsl */ `
   varying float vFoam;
   varying float vSediment;
   varying float vIce;
+  varying vec2 vVel;
 
   void main() {
     vec4 worldPosition = modelMatrix * vec4(position, 1.0);
@@ -404,6 +488,7 @@ const WATER_VERTEX_SHADER = /* glsl */ `
     vFoam = aFoam;
     vSediment = aSediment;
     vIce = aIce;
+    vVel = aVel;
     gl_Position = projectionMatrix * viewMatrix * worldPosition;
   }
 `;
@@ -412,9 +497,16 @@ const WATER_FRAGMENT_SHADER = /* glsl */ `
   uniform float uTime;
   uniform float uTempC;
   uniform float uWindSpeed;
+  uniform float uWaterIor;
+  uniform float uWaterF0;
+  uniform float uOpticalDensity;
+  uniform float uCapillaryAmp;
   uniform vec3 uSunDir;
   uniform vec3 uSunColor;
   uniform sampler2D uWaterNormalMap;
+  uniform sampler2D uRefractionMap;
+  uniform vec2 uResolution;
+  uniform float uHasRefraction;
 
   varying vec3 vWorldPos;
   varying vec3 vNormal;
@@ -422,33 +514,57 @@ const WATER_FRAGMENT_SHADER = /* glsl */ `
   varying float vFoam;
   varying float vSediment;
   varying float vIce;
+  varying vec2 vVel;
 
   ${GLSL_NOISE_LIB}
 
-  // Hybrid PBR capillary normal map (dual-scrolling) + analytical gravity swell spectrum
-  vec3 computePhotorealisticWaterNormal(vec3 N, vec3 worldPos, float time, float damp) {
-    float speed = 0.72 + clamp(uWindSpeed * 0.11, 0.0, 1.5);
+  // Dual-phase velocity-advected capillary normal map + fwidth-filtered gravity-capillary wavelets
+  vec3 computeRealWaterNormal(vec3 N, vec3 worldPos, vec2 flowVel, float time, float damp) {
+    float windK = 0.65 + clamp(uWindSpeed * 0.11, 0.0, 1.4);
     vec2 p = worldPos.xz;
+    vec2 fwXZ = fwidth(p);
+    float footprint = max(fwXZ.x, fwXZ.y);
+    // Smooth Nyquist footprint attenuation eliminates distant & grazing capillary shimmer
+    float fineFilter = 1.0 - smoothstep(0.030, 0.18, footprint);
+    float midFilter = 1.0 - smoothstep(0.085, 0.36, footprint);
     vec2 grad = vec2(0.0);
 
-    // 3 analytical gravity wave trains for coherent swell
-    float ph1 = dot(p, vec2(2.1, 1.3)) + time * 1.65 * speed;
-    grad += vec2(2.1, 1.3) * cos(ph1) * 0.013;
+    // 3 coherent physical gravity-capillary wave trains
+    float ph1 = dot(p, vec2(2.2, 1.35)) + time * 1.72 * windK;
+    grad += vec2(2.2, 1.35) * cos(ph1) * 0.011 * midFilter;
 
-    float ph2 = dot(p, vec2(-1.7, 2.9)) - time * 2.05 * speed;
-    grad += vec2(-1.7, 2.9) * cos(ph2) * 0.010;
+    float ph2 = dot(p, vec2(-1.85, 3.05)) - time * 2.15 * windK;
+    grad += vec2(-1.85, 3.05) * cos(ph2) * 0.0085 * midFilter;
 
-    float ph3 = dot(p, vec2(4.6, -3.5)) + time * 2.85 * speed;
-    grad += vec2(4.6, -3.5) * cos(ph3) * 0.0045;
+    float ph3 = dot(p, vec2(4.9, -3.7)) + time * 2.95 * windK;
+    grad += vec2(4.9, -3.7) * cos(ph3) * 0.0040 * fineFilter;
 
-    // Dual-scrolling PBR capillary normal map for razor-sharp photographic micro-ripples
-    vec2 uvA = p * 0.24 + vec2(time * 0.055 * speed, time * 0.032 * speed);
-    vec2 uvB = p * 0.46 + vec2(-time * 0.042 * speed, time * 0.068 * speed);
-    vec3 nA = texture2D(uWaterNormalMap, uvA).xyz * 2.0 - 1.0;
-    vec3 nB = texture2D(uWaterNormalMap, uvB).xyz * 2.0 - 1.0;
-    vec2 texGrad = (nA.xy * 0.62 + nB.xy * 0.48) * 0.16;
+    // Dual-phase Flow Mapping: capillary ripples physically stream along the live velocity vector field
+    vec2 clampedFlow = clamp(flowVel, vec2(-2.6), vec2(2.6));
+    vec2 advect = clampedFlow * 0.24 + vec2(0.14, 0.08) * windK;
+    float cycle = time * 0.34;
+    float phase0 = fract(cycle);
+    float phase1 = fract(cycle + 0.5);
+    float blend = abs(2.0 * phase0 - 1.0);
 
-    float amp = (0.58 + clamp(uWindSpeed * 0.065, 0.0, 0.9)) * damp;
+    vec2 baseUv = p * 0.28;
+    vec3 n0 = texture2D(uWaterNormalMap, baseUv - advect * phase0).xyz * 2.0 - 1.0;
+    vec3 n1 = texture2D(uWaterNormalMap, baseUv - advect * phase1 + vec2(0.37, 0.61)).xyz * 2.0 - 1.0;
+    vec2 flowGradA = mix(n0.xy, n1.xy, blend) * midFilter;
+
+    // High-frequency counter-scrolling wind micro-ripples attenuated cleanly by screen-space footprint
+    vec2 uvFine0 = p * 0.62 - advect * (phase0 * 1.35) + vec2(time * 0.032, -time * 0.025);
+    vec2 uvFine1 = p * 0.62 - advect * (phase1 * 1.35) + vec2(time * 0.032 + 0.51, -time * 0.025 + 0.29);
+    vec3 f0 = texture2D(uWaterNormalMap, uvFine0).xyz * 2.0 - 1.0;
+    vec3 f1 = texture2D(uWaterNormalMap, uvFine1).xyz * 2.0 - 1.0;
+    vec2 flowGradB = mix(f0.xy, f1.xy, blend) * fineFilter;
+
+    float flowBoost = clamp(length(clampedFlow) * 0.24, 0.0, 0.62);
+    vec2 texGrad = (flowGradA * 0.66 + flowGradB * 0.44) * (0.18 + flowBoost * 0.14);
+
+    // Lighter/lower-density water ripples slightly more easily; dense viscous brine tightens capillary slopes
+    float densityRippleMod = clamp(1.12 / max(0.75, uCapillaryAmp), 0.72, 1.30);
+    float amp = (0.64 + clamp(uWindSpeed * 0.065, 0.0, 0.90) + flowBoost * 0.38) * damp * densityRippleMod;
     return normalize(vec3(
       N.x + (grad.x + texGrad.x) * amp,
       max(0.28, N.y),
@@ -457,102 +573,218 @@ const WATER_FRAGMENT_SHADER = /* glsl */ `
   }
 
   void main() {
-    if (vDepth < 0.005 && vIce < 0.01) discard;
-
     vec3 V = normalize(cameraPosition - vWorldPos);
     vec3 L = normalize(uSunDir);
     float iceMask = clamp(vIce * 3.8, 0.0, 1.0);
+    float speed = length(vVel);
 
+    // Compute all screen-space derivatives BEFORE discard so 2x2 quad neighbors along shorelines never get NaN spikes
+    float fwDepth = fwidth(vDepth + vIce);
     vec3 baseN = normalize(vNormal);
     if (!gl_FrontFacing) baseN = -baseN;
-    vec3 N = computePhotorealisticWaterNormal(baseN, vWorldPos, uTime, 1.0 - iceMask * 0.88);
+    vec3 N = computeRealWaterNormal(baseN, vWorldPos, vVel, uTime, 1.0 - iceMask * 0.88);
+    vec3 dNdx = dFdx(N);
+    vec3 dNdy = dFdy(N);
+    float normalVar = clamp(dot(dNdx, dNdx) + dot(dNdy, dNdy), 0.0, 0.45);
 
-    // 1. Exact Schlick-Fresnel for air -> water (F0 = 0.0204)
+    if (vDepth < 0.005 && vIce < 0.01) discard;
+
+    // 1. Live Lorentz-Lorenz Schlick-Fresnel (F0 scales physically with molecular number density n)
     float NoV = max(dot(N, V), 0.001);
     float NoL = max(dot(N, L), 0.0);
-    float F0 = mix(0.0204, 0.018, iceMask);
+    float ior = mix(uWaterIor, 1.309, iceMask);
+    float F0 = mix(uWaterF0, 0.0179, iceMask);
     float fresnel = F0 + (1.0 - F0) * pow(1.0 - NoV, 5.0);
 
-    // 2. Beer-Lambert spectral depth absorption along true optical path
-    vec3 sigmaWater = vec3(0.58, 0.14, 0.055);
-    float opticalPath = vDepth / max(0.32, NoV);
-    vec3 transmittance = exp(-sigmaWater * opticalPath * 1.4);
+    // 2. True Snell Screen-Space Refraction + Chromatic R/G/B Dispersion driven by live IOR
+    vec2 screenUv = gl_FragCoord.xy / max(uResolution, vec2(1.0));
+    float edgeDamp = smoothstep(
+      0.0,
+      0.045,
+      min(min(screenUv.x, 1.0 - screenUv.x), min(screenUv.y, 1.0 - screenUv.y))
+    );
+    vec3 viewN = normalize(mat3(viewMatrix) * N);
+    float iorScale = clamp((ior - 1.0) / 0.333, 0.45, 1.65);
+    float refrStrength = clamp(vDepth * 0.82, 0.015, 0.72) * 0.062 * iorScale * (1.0 - iceMask * 0.85) * edgeDamp;
+    vec2 refrShift = viewN.xy * refrStrength;
 
-    vec3 shallowCol = vec3(0.04, 0.50, 0.55);
-    vec3 deepCol = vec3(0.006, 0.068, 0.155);
-    vec3 waterBody = mix(deepCol, shallowCol, clamp(transmittance.g * 0.82 + transmittance.b * 0.18, 0.0, 1.0));
+    vec3 bgLinear = vec3(0.04, 0.12, 0.16);
+    if (uHasRefraction > 0.5) {
+      float dispSpan = 0.065 * iorScale;
+      vec2 uvR = clamp(screenUv + refrShift * (1.0 - dispSpan), vec2(0.003), vec2(0.997));
+      vec2 uvG = clamp(screenUv + refrShift, vec2(0.003), vec2(0.997));
+      vec2 uvB = clamp(screenUv + refrShift * (1.0 + dispSpan), vec2(0.003), vec2(0.997));
+      bgLinear = vec3(
+        texture2D(uRefractionMap, uvR).r,
+        texture2D(uRefractionMap, uvG).g,
+        texture2D(uRefractionMap, uvB).b
+      );
+    }
 
-    // Suspended sediment turbidity (silt scattering)
-    float turbidity = clamp(vSediment * 13.0, 0.0, 0.85);
-    vec3 siltColor = vec3(0.42, 0.31, 0.18) * (0.52 + 0.48 * NoL);
-    waterBody = mix(waterBody, siltColor, turbidity);
-
-    // 3. Backlit emerald wave-crest Subsurface Scattering (SSS) + internal volume GI
-    vec3 H_sss = normalize(L + N * 0.45);
-    float sssDot = pow(clamp(dot(V, -H_sss), 0.0, 1.0), 3.4);
-    float waveThinness = clamp(1.0 - vDepth * 0.62, 0.18, 1.0) * (1.0 - turbidity * 0.75);
-    vec3 sssCol = vec3(0.03, 0.68, 0.62) * sssDot * waveThinness * 0.78 * (1.0 - iceMask);
+    // 3. Pope & Fry (1997) Physical Beer-Lambert Spectral Transmission scaled by molecular density
+    float sinI2 = max(0.0, 1.0 - NoV * NoV);
+    float cosT = sqrt(max(0.18, 1.0 - sinI2 / (ior * ior)));
+    float opticalPath = (vDepth / max(0.35, cosT)) * clamp(uOpticalDensity, 0.45, 1.85);
+    float turbidity = clamp(vSediment * 12.0, 0.0, 0.85);
+    vec3 sigmaA = vec3(0.44, 0.088, 0.036) + turbidity * vec3(1.65, 2.05, 2.85);
+    vec3 transmittance = exp(-sigmaA * opticalPath * 1.38);
 
     float skyIrrad = clamp(N.y * 0.5 + 0.5, 0.0, 1.0);
-    vec3 volumeGI = vec3(0.02, 0.21, 0.29) * (0.45 + 0.55 * skyIrrad) * (1.0 - turbidity * 0.65) * (1.0 - iceMask);
-    waterBody += volumeGI * clamp(1.0 - exp(-vDepth * 1.4), 0.15, 1.0);
+    // Molecular packing shifts volume scatter from airy pale cyan (low n) to deep emerald-cobalt (dense brine)
+    float densityShift = clamp((uOpticalDensity - 0.72) / 0.65, 0.0, 1.0);
+    vec3 lightWaterScatter = vec3(0.018, 0.115, 0.148);
+    vec3 denseBrineScatter = vec3(0.003, 0.048, 0.082);
+    vec3 clearScatter = mix(lightWaterScatter, denseBrineScatter, densityShift) * (0.45 + 0.55 * skyIrrad);
+    vec3 siltScatter = vec3(0.16, 0.115, 0.062) * (0.42 + 0.58 * NoL);
+    vec3 volumeScatter = mix(clearScatter, siltScatter, turbidity);
 
-    // 4. Coherent sky + cloud reflection + Dual-Lobe GGX Photographic Sun Glitter
+    vec3 refractedCol = bgLinear * transmittance + volumeScatter * (vec3(1.0) - transmittance);
+
+    // 4. Physical emerald-aqua Subsurface Scattering (SSS) through thin backlit wave crests
+    vec3 H_sss = normalize(L + N * 0.42);
+    float sssDot = pow(clamp(dot(V, -H_sss), 0.0, 1.0), 3.6);
+    float crestSlope = smoothstep(0.05, 0.32, 1.0 - clamp(baseN.y, 0.0, 1.0));
+    float waveThinness = smoothstep(0.03, 0.28, vDepth) * exp(-vDepth * 0.78 * uOpticalDensity) * (0.30 + 0.70 * crestSlope) * (1.0 - turbidity * 0.8);
+    vec3 sssCol = vec3(0.022, 0.30, 0.29) * sssDot * waveThinness * 1.45 * (1.0 - iceMask);
+
+    // 5. Mirror-Crisp Atmospheric Sky/Cloud Reflection + Kaplanyan-Hill Specular-AA Dual-Lobe GGX
     vec3 R = reflect(-V, N);
-    vec3 envRefl = sampleAtmosphereFast(R, L, uTime, false);
+    vec3 envRefl = sampleAtmosphereFast(vec3(R.x, max(R.y, 0.015), R.z), L, uTime, true);
 
     vec3 H = normalize(L + V);
     float NoH = max(dot(N, H), 0.0);
-    // Sharp micro-glitter lobe
-    float r1 = mix(0.022, 0.20, iceMask);
+    // Screen-space normal variance widens GGX roughness cleanly so wave edges & grazing angles never shimmer
+    float aaRough2 = normalVar * 0.58;
+    float baseR1 = mix(0.018, 0.18, iceMask);
+    float r1 = clamp(sqrt(baseR1 * baseR1 + aaRough2), 0.018, 0.52);
     float a1 = r1 * r1 * r1 * r1;
     float d1 = NoH * NoH * (a1 - 1.0) + 1.0;
-    float specSharp = clamp((a1 / max(3.14159 * d1 * d1, 0.0001)) * 0.16, 0.0, 6.8);
-    // Broad solar sheen lobe
-    float r2 = 0.13;
+    float specSharp = clamp((a1 / max(3.14159 * d1 * d1, 0.00012)) * 0.34, 0.0, 11.0);
+    // Broad solar horizon shimmer lobe
+    float r2 = clamp(sqrt(0.10 * 0.10 + aaRough2 * 0.65), 0.10, 0.58);
     float a2 = r2 * r2 * r2 * r2;
     float d2 = NoH * NoH * (a2 - 1.0) + 1.0;
-    float specBroad = clamp((a2 / max(3.14159 * d2 * d2, 0.0001)) * 0.055, 0.0, 1.2);
+    float specBroad = clamp((a2 / max(3.14159 * d2 * d2, 0.00012)) * 0.092, 0.0, 2.0);
 
-    vec3 color = mix(waterBody + sssCol, envRefl, clamp(fresnel * 0.95 + 0.035, 0.0, 0.98));
-    color += uSunColor * (specSharp + specBroad) * NoL * (1.0 - turbidity * 0.35);
+    float reflWeight = clamp(fresnel * 1.06 + 0.022, 0.03, 0.95);
+    vec3 color = mix(refractedCol + sssCol, envRefl, reflWeight);
+    color += uSunColor * (specSharp + specBroad) * NoL * (1.0 - turbidity * 0.3);
 
-    // 5. Lacy cellular whitewater foam + breaking-wave steepness surf edges
+    // 6. Flow-advected cellular lacy aerated whitewater foam & broken waterfall streaks
     float waveSteepness = 1.0 - clamp(N.y, 0.0, 1.0);
-    float breakingCrest = smoothstep(0.14, 0.42, waveSteepness) * smoothstep(0.05, 0.22, vDepth);
+    float breakingCrest = smoothstep(0.18, 0.50, waveSteepness) * smoothstep(0.05, 0.28, vDepth);
     float foamMask = 0.0;
-    if ((vFoam > 0.015 || vDepth < 0.11 || breakingCrest > 0.02) && iceMask < 0.95) {
-      float foamNoise = fbm2(vWorldPos.xz * 4.8 + vec2(uTime * 0.38, -uTime * 0.30));
-      float foamFine = vnoise(vWorldPos.xz * 13.5 - vec2(uTime * 0.55, uTime * 0.42));
-      float lacyPattern = smoothstep(0.28, 0.75, foamNoise * 0.65 + foamFine * 0.35);
+    if ((vFoam > 0.015 || vDepth < 0.085 || breakingCrest > 0.02) && iceMask < 0.95) {
+      vec2 foamFlow = clamp(vVel, vec2(-2.4), vec2(2.4)) * 0.18;
+      float fCycle = uTime * 0.34;
+      float fp0 = fract(fCycle);
+      float fp1 = fract(fCycle + 0.5);
+      float fb = abs(2.0 * fp0 - 1.0);
+      // Flow-aligned anisotropic streak scale breaks up solid white waterfall sheets into frothy ribbons
+      vec2 streakUv = vWorldPos.xz * 4.8 + vec2(0.0, vWorldPos.y * 3.4);
+      float nMacro = mix(
+        fbm2(streakUv - foamFlow * fp0),
+        fbm2(streakUv - foamFlow * fp1 + vec2(3.1, 7.4)),
+        fb
+      );
+      float nMicro = vnoise(vWorldPos.xz * 18.0 + vec2(vWorldPos.y * 9.0, 0.0) - foamFlow * 0.9 + vec2(uTime * 0.28, -uTime * 0.24));
+      float lacyPattern = pow(smoothstep(0.30, 0.80, nMacro * 0.58 + nMicro * 0.42), 1.35);
 
-      float shoreBand = smoothstep(0.105, 0.010, vDepth) * (0.46 + 0.54 * lacyPattern);
-      float crestFoam = clamp((vFoam + breakingCrest * 0.72) * (0.52 + 0.85 * lacyPattern), 0.0, 1.0);
-      foamMask = clamp(crestFoam + shoreBand * 0.72, 0.0, 1.0) * (1.0 - iceMask);
+      // Subtle delicate shoreline micro-foam (only where water laps at shore/walls)
+      float shoreBand = smoothstep(0.068, 0.008, vDepth) * smoothstep(0.06, 0.65, speed + 0.12) * (0.20 + 0.80 * lacyPattern);
+      float crestFoam = clamp((vFoam * 0.88 + breakingCrest * 0.58) * (0.24 + 0.95 * lacyPattern), 0.0, 1.0);
+      foamMask = clamp(crestFoam + shoreBand * 0.48, 0.0, 1.0) * (1.0 - iceMask);
 
-      vec3 foamGI = vec3(0.44, 0.60, 0.78) * 0.48 + vec3(1.0, 0.94, 0.84) * NoL * 0.74;
-      vec3 foamLit = vec3(0.97, 0.99, 1.0) * foamGI;
-      color = mix(color, foamLit, foamMask * 0.92);
+      vec3 foamLit = vec3(0.93, 0.96, 0.99) * (vec3(0.26, 0.40, 0.58) * 0.66 + vec3(1.0, 0.94, 0.84) * NoL * 1.15);
+      color = mix(color, foamLit, foamMask * 0.84);
     }
 
-    // 6. Crystalline ice sheet & boiling shimmer
+    // 7. Crystalline glacial ice sheet & boiling steam bubbles
     if (iceMask > 0.01) {
       float iceFacet = fbm2(vWorldPos.xz * 5.2);
-      vec3 iceCol = mix(vec3(0.66, 0.85, 0.96), vec3(0.93, 0.98, 1.0), clamp(fresnel + iceFacet * 0.35, 0.0, 1.0));
-      color = mix(color, iceCol, iceMask * 0.88);
+      vec3 iceCol = mix(vec3(0.36, 0.60, 0.78), vec3(0.86, 0.94, 0.98), clamp(fresnel + iceFacet * 0.38, 0.0, 1.0));
+      color = mix(color, iceCol * (0.55 + 0.65 * NoL), iceMask * 0.88);
     }
     if (uTempC > 92.0) {
       float boil = clamp((uTempC - 92.0) / 18.0, 0.0, 0.48);
-      float fizz = vnoise(vWorldPos.xz * 14.0 + vec2(uTime * 7.0, -uTime * 6.0));
-      color = mix(color, vec3(0.96, 0.98, 1.0), boil * smoothstep(0.45, 0.85, fizz) * 0.65);
+      float fizz = vnoise(vWorldPos.xz * 15.0 + vec2(uTime * 7.2, -uTime * 6.1));
+      color = mix(color, vec3(0.95, 0.97, 1.0), boil * smoothstep(0.45, 0.85, fizz) * 0.70);
     }
 
-    // Optical transparency: crystal-clear over shallow pebbles, rich & reflective in deep/foamy/frozen water
-    float depthAlpha = 1.0 - exp(-vDepth * (1.85 + turbidity * 5.2));
-    float shoreFade = smoothstep(0.005, 0.030, vDepth + vIce);
-    float alpha = clamp(max(depthAlpha, max(fresnel * 0.94, max(foamMask * 0.94, iceMask * 0.94))), 0.14, 0.985) * shoreFade;
+    // Smooth fwidth-aware shoreline contact fade (prevents stair-stepping & Kantenflimmern along shore)
+    float shoreFade = smoothstep(0.004, max(0.028, 0.004 + fwDepth * 1.65), vDepth + vIce);
+    float alpha = uHasRefraction > 0.5
+      ? shoreFade
+      : clamp(max(1.0 - exp(-vDepth * 1.8), max(fresnel * 0.94, max(foamMask * 0.96, iceMask * 0.95))), 0.22, 0.99) * shoreFade;
 
     gl_FragColor = vec4(color, alpha);
+    #include <tonemapping_fragment>
+    #include <colorspace_fragment>
+  }
+`;
+
+const WATER_SKIRT_VERTEX_SHADER = /* glsl */ `
+  varying vec2 vUv;
+  varying vec3 vWorldPos;
+  varying vec3 vNormal;
+
+  void main() {
+    vUv = uv;
+    vec4 wp = modelMatrix * vec4(position, 1.0);
+    vWorldPos = wp.xyz;
+    vNormal = normalize(mat3(modelMatrix) * normal);
+    gl_Position = projectionMatrix * viewMatrix * wp;
+  }
+`;
+
+const WATER_SKIRT_FRAGMENT_SHADER = /* glsl */ `
+  uniform float uTime;
+  uniform vec3 uSunDir;
+  uniform float uWaterF0;
+  uniform float uOpticalDensity;
+  uniform sampler2D uRefractionMap;
+  uniform vec2 uResolution;
+  uniform float uHasRefraction;
+
+  varying vec2 vUv;
+  varying vec3 vWorldPos;
+  varying vec3 vNormal;
+
+  ${GLSL_NOISE_LIB}
+
+  void main() {
+    vec3 V = normalize(cameraPosition - vWorldPos);
+    vec3 N = normalize(vNormal);
+    vec3 L = normalize(uSunDir);
+    float NoV = max(dot(N, V), 0.02);
+    float fresnel = uWaterF0 + (1.0 - uWaterF0) * pow(1.0 - NoV, 4.5);
+
+    // Subtle refraction through acrylic cutaway wall into submerged water volume
+    vec2 screenUv = gl_FragCoord.xy / max(uResolution, vec2(1.0));
+    float ripple = sin(vUv.x * 16.0 + uTime * 2.1) * 0.0028 * smoothstep(0.5, 1.0, vUv.y);
+    vec3 bgCol = uHasRefraction > 0.5
+      ? texture2D(uRefractionMap, clamp(screenUv + vec2(ripple, ripple * 0.6), vec2(0.004), vec2(0.996))).rgb
+      : vec3(0.04, 0.14, 0.22);
+
+    // Depth-dependent vertical Beer-Lambert attenuation scaled by live molecular density
+    float depthFrac = clamp(1.0 - vUv.y, 0.0, 1.0);
+    vec3 volTrans = exp(-vec3(0.75, 0.22, 0.10) * (0.45 + depthFrac * 1.65) * clamp(uOpticalDensity, 0.45, 1.85));
+    vec3 deepTint = mix(vec3(0.015, 0.12, 0.19), vec3(0.005, 0.048, 0.095), depthFrac);
+    vec3 col = bgCol * volTrans + deepTint * (vec3(1.0) - volTrans);
+
+    // Gentle sunlit internal water-column rays descending from top surface
+    float shaft = pow(0.5 + 0.5 * sin(vUv.x * 11.0 + uTime * 1.15 - depthFrac * 2.2), 3.0);
+    col += vec3(0.04, 0.19, 0.24) * shaft * (1.0 - depthFrac) * 0.45;
+
+    // Bright glass-water top capillary meniscus edge
+    float meniscus = smoothstep(0.92, 0.996, vUv.y);
+    vec3 skyRefl = sampleAtmosphereFast(reflect(-V, N), L, uTime, false);
+    col = mix(col, skyRefl, fresnel * 0.40);
+    col += vec3(0.62, 0.86, 0.98) * meniscus * 0.92;
+
+    gl_FragColor = vec4(col, uHasRefraction > 0.5 ? 0.95 : 0.68);
+    #include <tonemapping_fragment>
+    #include <colorspace_fragment>
   }
 `;
 
@@ -597,6 +829,7 @@ function buildGridGeometry(
     geo.setAttribute('aFoam', new THREE.BufferAttribute(new Float32Array(count), 1));
     geo.setAttribute('aSediment', new THREE.BufferAttribute(new Float32Array(count), 1));
     geo.setAttribute('aIce', new THREE.BufferAttribute(new Float32Array(count), 1));
+    geo.setAttribute('aVel', new THREE.BufferAttribute(new Float32Array(count * 2), 2));
   } else if (mode === 'terrain') {
     geo.setAttribute('aWaterDepth', new THREE.BufferAttribute(new Float32Array(count), 1));
     geo.setAttribute('aSediment', new THREE.BufferAttribute(new Float32Array(count), 1));
@@ -649,12 +882,100 @@ function WaterLabScene({
   onTiltChange,
   handCursorRef,
   aiTextures,
+  cameraPreset = 'iso',
+  cameraPresetNonce = 0,
+  skyPreset = 'noon',
+  toneMapping = 'agx',
+  isSoftwareGl = false,
 }: WaterSceneProps) {
-  const { gl, scene, camera } = useThree();
+  const { gl, scene, camera, invalidate } = useThree();
+  const skySpec = useMemo(() => getSkyPreset(skyPreset), [skyPreset]);
+  const orbitRef = useRef<any>(null);
+  const camTransitionRef = useRef<{
+    active: boolean;
+    pos: THREE.Vector3;
+    target: THREE.Vector3;
+  }>({
+    active: false,
+    pos: new THREE.Vector3(8.8, 7.6, 9.2),
+    target: new THREE.Vector3(0, 0.35, 0),
+  });
+
+  useEffect(() => {
+    if (cameraPresetNonce <= 0) return;
+    const spec = CAMERA_PRESETS[cameraPreset] ?? CAMERA_PRESETS.iso;
+    if (isSoftwareGl) {
+      camera.position.set(spec.pos[0], spec.pos[1], spec.pos[2]);
+      const ctrl = orbitRef.current;
+      if (ctrl && ctrl.target) {
+        ctrl.target.set(spec.target[0], spec.target[1], spec.target[2]);
+        ctrl.update();
+      } else {
+        camera.lookAt(spec.target[0], spec.target[1], spec.target[2]);
+      }
+      camTransitionRef.current.active = false;
+      invalidate();
+      return;
+    }
+    camTransitionRef.current.pos.set(spec.pos[0], spec.pos[1], spec.pos[2]);
+    camTransitionRef.current.target.set(
+      spec.target[0],
+      spec.target[1],
+      spec.target[2],
+    );
+    camTransitionRef.current.active = true;
+  }, [camera, cameraPreset, cameraPresetNonce, invalidate, isSoftwareGl]);
+
+  // Software-WebGL demand-loop driver (~6 Hz while playing) so headless/SwiftShader never starves the compositor
+  useEffect(() => {
+    if (!isSoftwareGl) return;
+    invalidate();
+    if (!isPlaying) return;
+    const id = window.setInterval(() => invalidate(), 160);
+    return () => window.clearInterval(id);
+  }, [isSoftwareGl, isPlaying, invalidate, stepSignal, obstacleRevision, config]);
+
+  useEffect(() => {
+    const dom = gl.domElement;
+    const handleContextLost = (ev: Event) => {
+      ev.preventDefault();
+    };
+    dom.addEventListener('webglcontextlost', handleContextLost, false);
+    return () => {
+      dom.removeEventListener('webglcontextlost', handleContextLost, false);
+    };
+  }, [gl]);
+
+  const waterMeshRef = useRef<THREE.Mesh>(null);
+  const waterSkirtMeshRef = useRef<THREE.Mesh>(null);
+
+  const refractRT = useMemo(() => {
+    const supportsHalfFloat =
+      gl.capabilities.isWebGL2 &&
+      Boolean(gl.extensions.get('EXT_color_buffer_float'));
+    return new THREE.WebGLRenderTarget(512, 512, {
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      type: supportsHalfFloat ? THREE.HalfFloatType : THREE.UnsignedByteType,
+      // Keep samples: 0 for HalfFloat HDR RT so WebGL2 never triggers GL_FRAMEBUFFER_INCOMPLETE_MULTISAMPLE on ANGLE/Metal
+      samples: 0,
+      depthBuffer: true,
+      stencilBuffer: false,
+    });
+  }, [gl]);
+
+  useEffect(() => {
+    return () => {
+      refractRT.dispose();
+    };
+  }, [refractRT]);
+
+  const captureRefractionPassRef = useRef<() => void>(() => {});
 
   useEffect(() => {
     if (!renderBeforeCaptureRef) return;
     renderBeforeCaptureRef.current = () => {
+      captureRefractionPassRef.current();
       gl.render(scene, camera);
     };
     return () => {
@@ -683,18 +1004,80 @@ function WaterLabScene({
     [config.gridSize],
   );
 
-  const concreteTex = useMemo(() => createConcreteTextures(), []);
-  const asphaltTex = useMemo(() => createAsphaltTextures(), []);
-  const steelTex = useMemo(() => createSteelTextures(), []);
-  const woodTex = useMemo(() => createWoodTextures(), []);
-  const rockTex = useMemo(() => createRockStrataTextures(), []);
-  const iceTex = useMemo(() => createIceTextures(), []);
-  const waterNormalTex = useMemo(() => createWaterNormalTexture(), []);
+  // Instant 16x16 neutral placeholders (< 1ms) upgraded immediately to 512px photorealistic PBR scans
+  const concreteTex = useMemo(() => createPlaceholderPbrSet('#8a9299', 0.78, 2), []);
+  const asphaltTex = useMemo(() => createPlaceholderPbrSet('#3c4147', 0.82, 3), []);
+  const steelTex = useMemo(() => createPlaceholderPbrSet('#6a7684', 0.36, 2), []);
+  const woodTex = useMemo(() => createPlaceholderPbrSet('#9e754a', 0.72, 1), []);
+  const rockTex = useMemo(() => createPlaceholderPbrSet('#6b665e', 0.84, 3), []);
+  const iceTex = useMemo(() => createPlaceholderPbrSet('#b8e2f6', 0.22, 2), []);
+  const waterNormalTex = useMemo(() => {
+    const tex = createWaterNormalTexture();
+    tex.generateMipmaps = true;
+    tex.minFilter = THREE.LinearMipmapLinearFilter;
+    tex.magFilter = THREE.LinearFilter;
+    tex.anisotropy = Math.min(8, gl.capabilities.getMaxAnisotropy());
+    tex.needsUpdate = true;
+    return tex;
+  }, [gl]);
   const mistTex = useMemo(() => createMistSpriteTexture(), []);
 
   const activeRockTex = aiTextures?.terrain ?? rockTex;
   const activeConcreteTex = aiTextures?.concrete ?? concreteTex;
   const activeAsphaltTex = aiTextures?.asphalt ?? asphaltTex;
+
+  // Sequentially upgrade all 6 PBR texture sets in-place with crisp 512px photorealistic scans
+  useEffect(() => {
+    let cancelled = false;
+    const texSize = 512;
+    const tasks: Array<[PbrTextureSet, keyof typeof PHOTOREALISTIC_PBR_MAP]> = [
+      [concreteTex, 'concrete'],
+      [rockTex, 'rock'],
+      [asphaltTex, 'asphalt'],
+      [steelTex, 'steel'],
+      [woodTex, 'wood'],
+      [iceTex, 'ice'],
+    ];
+
+    void (async () => {
+      for (const [target, key] of tasks) {
+        if (cancelled) return;
+        const spec = PHOTOREALISTIC_PBR_MAP[key];
+        await upgradePbrSetFromImageUrl(target, spec.imageUrl, {
+          size: texSize,
+          normalStrength: spec.normalStrength,
+          minRough: spec.minRough,
+          maxRough: spec.maxRough,
+          repeat: spec.repeat,
+        });
+        if (!cancelled) {
+          invalidate();
+          await new Promise<void>((resolve) => {
+            window.requestAnimationFrame(() => window.setTimeout(resolve, 24));
+          });
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [concreteTex, rockTex, asphaltTex, steelTex, woodTex, iceTex, invalidate]);
+
+  const sharedAtmoUniforms = useMemo(
+    () => ({
+      uZenithCol: { value: new THREE.Vector3(...skySpec.zenithRgb) },
+      uMidSkyCol: { value: new THREE.Vector3(...skySpec.midSkyRgb) },
+      uHorizonCol: { value: new THREE.Vector3(...skySpec.horizonRgb) },
+      uWarmHazeCol: { value: new THREE.Vector3(...skySpec.warmHazeRgb) },
+      uSunDiscCol: { value: new THREE.Vector3(...skySpec.sunDiscRgb) },
+      uCloudShadowCol: { value: new THREE.Vector3(...skySpec.cloudShadowRgb) },
+      uCloudSunlitCol: { value: new THREE.Vector3(...skySpec.cloudSunlitRgb) },
+    }),
+    // Initialized once; mutated reactively in skySpec effect below
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
 
   const skyShaderMat = useMemo(
     () =>
@@ -704,11 +1087,12 @@ function WaterLabScene({
         uniforms: {
           uTime: { value: 0 },
           uSunDir: { value: SUN_DIRECTION.clone() },
+          ...sharedAtmoUniforms,
         },
         side: THREE.BackSide,
         depthWrite: false,
       }),
-    [],
+    [sharedAtmoUniforms],
   );
 
   const floorShaderMat = useMemo(
@@ -718,48 +1102,11 @@ function WaterLabScene({
         fragmentShader: FLOOR_FRAGMENT_SHADER,
         uniforms: {
           uSunDir: { value: SUN_DIRECTION.clone() },
+          ...sharedAtmoUniforms,
         },
       }),
-    [],
+    [sharedAtmoUniforms],
   );
-
-  // Real-time GPU PMREM Image-Based Global Illumination (diffuse irradiance + pre-filtered specular IBL)
-  useEffect(() => {
-    if (config.renderMode !== 'pbr') {
-      scene.environment = null;
-      return;
-    }
-
-    const pmrem = new THREE.PMREMGenerator(gl);
-    pmrem.compileEquirectangularShader();
-
-    const envScene = new THREE.Scene();
-    const domeGeo = new THREE.SphereGeometry(20, 32, 24);
-    const domeMesh = new THREE.Mesh(domeGeo, skyShaderMat);
-    envScene.add(domeMesh);
-
-    // Lower hemisphere warm terrain + aquamarine water bounce card for indirect IBL radiosity
-    const bounceGeo = new THREE.PlaneGeometry(36, 36);
-    const bounceMat = new THREE.MeshBasicMaterial({ color: '#2b5868' });
-    const bounceMesh = new THREE.Mesh(bounceGeo, bounceMat);
-    bounceMesh.rotation.x = -Math.PI / 2;
-    bounceMesh.position.y = -4;
-    envScene.add(bounceMesh);
-
-    const envRT = pmrem.fromScene(envScene, 0.04);
-    scene.environment = envRT.texture;
-
-    return () => {
-      if (scene.environment === envRT.texture) {
-        scene.environment = null;
-      }
-      envRT.dispose();
-      domeGeo.dispose();
-      bounceGeo.dispose();
-      bounceMat.dispose();
-      pmrem.dispose();
-    };
-  }, [gl, scene, skyShaderMat, config.renderMode]);
 
   const terrainShaderMat = useMemo(
     () =>
@@ -769,11 +1116,14 @@ function WaterLabScene({
         uniforms: {
           uTime: { value: 0 },
           uSunDir: { value: SUN_DIRECTION.clone() },
+          uWaterIor: { value: 1.333 },
+          uOpticalDensity: { value: 1.0 },
           uDetailMap: { value: rockTex.map },
           uNormalMap: { value: rockTex.normalMap },
+          ...sharedAtmoUniforms,
         },
       }),
-    [rockTex],
+    [rockTex, sharedAtmoUniforms],
   );
 
   useEffect(() => {
@@ -791,15 +1141,48 @@ function WaterLabScene({
           uTime: { value: 0 },
           uTempC: { value: 18 },
           uWindSpeed: { value: 3.5 },
+          uWaterIor: { value: 1.333 },
+          uWaterF0: { value: 0.02037 },
+          uOpticalDensity: { value: 1.0 },
+          uCapillaryAmp: { value: 1.0 },
           uSunDir: { value: SUN_DIRECTION.clone() },
           uSunColor: { value: new THREE.Color('#fff2d6') },
           uWaterNormalMap: { value: waterNormalTex },
+          uRefractionMap: { value: refractRT.texture },
+          uResolution: { value: new THREE.Vector2(1024, 768) },
+          uHasRefraction: { value: 0 },
+          ...sharedAtmoUniforms,
         },
         transparent: true,
         depthWrite: false,
-        side: THREE.DoubleSide,
+        side: THREE.FrontSide,
       }),
-    [waterNormalTex],
+    [waterNormalTex, refractRT, sharedAtmoUniforms],
+  );
+
+  const waterSkirtShaderMat = useMemo(
+    () =>
+      new THREE.ShaderMaterial({
+        vertexShader: WATER_SKIRT_VERTEX_SHADER,
+        fragmentShader: WATER_SKIRT_FRAGMENT_SHADER,
+        uniforms: {
+          uTime: { value: 0 },
+          uSunDir: { value: SUN_DIRECTION.clone() },
+          uWaterF0: { value: 0.02037 },
+          uOpticalDensity: { value: 1.0 },
+          uRefractionMap: { value: refractRT.texture },
+          uResolution: { value: new THREE.Vector2(1024, 768) },
+          uHasRefraction: { value: 0 },
+          ...sharedAtmoUniforms,
+        },
+        transparent: true,
+        depthWrite: false,
+        polygonOffset: true,
+        polygonOffsetFactor: -1,
+        polygonOffsetUnits: -1,
+        side: THREE.FrontSide,
+      }),
+    [refractRT, sharedAtmoUniforms],
   );
 
   const visualParticleGeo = useMemo(() => {
@@ -826,7 +1209,7 @@ function WaterLabScene({
   }, [terrainGeo, waterGeo, gwGeo, terrainSkirtGeo, waterSkirtGeo]);
 
   const tankFrameGeo = useMemo(
-    () => new THREE.BoxGeometry(WORLD_SIZE + 0.08, 2.8, WORLD_SIZE + 0.08),
+    () => new THREE.BoxGeometry(WORLD_SIZE + 0.14, 2.8, WORLD_SIZE + 0.14),
     [],
   );
 
@@ -838,6 +1221,7 @@ function WaterLabScene({
       floorShaderMat.dispose();
       terrainShaderMat.dispose();
       waterShaderMat.dispose();
+      waterSkirtShaderMat.dispose();
       concreteTex.dispose();
       asphaltTex.dispose();
       steelTex.dispose();
@@ -854,6 +1238,7 @@ function WaterLabScene({
     floorShaderMat,
     terrainShaderMat,
     waterShaderMat,
+    waterSkirtShaderMat,
     concreteTex,
     asphaltTex,
     steelTex,
@@ -864,16 +1249,137 @@ function WaterLabScene({
     mistTex,
   ]);
 
+  // Sync atmospheric uniforms & rebuild PMREM IBL environment whenever Sky Preset changes
+  useEffect(() => {
+    sharedAtmoUniforms.uZenithCol.value.set(...skySpec.zenithRgb);
+    sharedAtmoUniforms.uMidSkyCol.value.set(...skySpec.midSkyRgb);
+    sharedAtmoUniforms.uHorizonCol.value.set(...skySpec.horizonRgb);
+    sharedAtmoUniforms.uWarmHazeCol.value.set(...skySpec.warmHazeRgb);
+    sharedAtmoUniforms.uSunDiscCol.value.set(...skySpec.sunDiscRgb);
+    sharedAtmoUniforms.uCloudShadowCol.value.set(...skySpec.cloudShadowRgb);
+    sharedAtmoUniforms.uCloudSunlitCol.value.set(...skySpec.cloudSunlitRgb);
+
+    const [sx, sy, sz] = skySpec.sunDir;
+    skyShaderMat.uniforms.uSunDir.value.set(sx, sy, sz);
+    floorShaderMat.uniforms.uSunDir.value.set(sx, sy, sz);
+    terrainShaderMat.uniforms.uSunDir.value.set(sx, sy, sz);
+    waterShaderMat.uniforms.uSunDir.value.set(sx, sy, sz);
+    waterSkirtShaderMat.uniforms.uSunDir.value.set(sx, sy, sz);
+    waterShaderMat.uniforms.uSunColor.value.setRGB(
+      skySpec.waterSunRgb[0],
+      skySpec.waterSunRgb[1],
+      skySpec.waterSunRgb[2],
+    );
+    gl.toneMappingExposure = skySpec.exposure;
+
+    if (config.renderMode !== 'pbr') {
+      scene.environment = null;
+      invalidate();
+      return;
+    }
+
+    const pmrem = new THREE.PMREMGenerator(gl);
+    pmrem.compileEquirectangularShader();
+
+    const envScene = new THREE.Scene();
+    const domeGeo = new THREE.SphereGeometry(20, 32, 24);
+    const domeMesh = new THREE.Mesh(domeGeo, skyShaderMat);
+    envScene.add(domeMesh);
+
+    const bounceGeo = new THREE.PlaneGeometry(36, 36);
+    const bounceMat = new THREE.MeshBasicMaterial({ color: skySpec.hemiGroundColor });
+    const bounceMesh = new THREE.Mesh(bounceGeo, bounceMat);
+    bounceMesh.rotation.x = -Math.PI / 2;
+    bounceMesh.position.y = -4;
+    envScene.add(bounceMesh);
+
+    const envRT = pmrem.fromScene(envScene, 0.04);
+    scene.environment = envRT.texture;
+    invalidate();
+
+    return () => {
+      if (scene.environment === envRT.texture) {
+        scene.environment = null;
+      }
+      envRT.dispose();
+      domeGeo.dispose();
+      bounceGeo.dispose();
+      bounceMat.dispose();
+      pmrem.dispose();
+    };
+  }, [
+    gl,
+    scene,
+    skySpec,
+    sharedAtmoUniforms,
+    skyShaderMat,
+    floorShaderMat,
+    terrainShaderMat,
+    waterShaderMat,
+    waterSkirtShaderMat,
+    config.renderMode,
+    invalidate,
+  ]);
+
+  // Sync HDR tone mapping operator (AgX vs ACES Filmic) without rebaking PMREM IBL
+  useEffect(() => {
+    const targetMode =
+      toneMapping === 'aces' ? THREE.ACESFilmicToneMapping : THREE.AgXToneMapping;
+    if (gl.toneMapping !== targetMode) {
+      gl.toneMapping = targetMode;
+    }
+    skyShaderMat.needsUpdate = true;
+    floorShaderMat.needsUpdate = true;
+    terrainShaderMat.needsUpdate = true;
+    waterShaderMat.needsUpdate = true;
+    waterSkirtShaderMat.needsUpdate = true;
+    scene.traverse((obj) => {
+      const mesh = obj as THREE.Mesh;
+      if (!mesh.material) return;
+      if (Array.isArray(mesh.material)) {
+        for (const m of mesh.material) m.needsUpdate = true;
+      } else {
+        mesh.material.needsUpdate = true;
+      }
+    });
+    invalidate();
+  }, [
+    gl,
+    scene,
+    toneMapping,
+    skyShaderMat,
+    floorShaderMat,
+    terrainShaderMat,
+    waterShaderMat,
+    waterSkirtShaderMat,
+    invalidate,
+  ]);
+
   const basinGroupRef = useRef<THREE.Group>(null);
   const handCursorMeshRef = useRef<THREE.Group>(null);
   const fluidInstancedRef = useRef<THREE.InstancedMesh>(null);
   const voxelInstancedRef = useRef<THREE.InstancedMesh>(null);
   const velFieldInstancedRef = useRef<THREE.InstancedMesh>(null);
+  const sprayInstancedRef = useRef<THREE.InstancedMesh>(null);
   const bodyRefs = useRef<Array<THREE.Group | null>>([]);
+  const bodyWakeRefs = useRef<Array<THREE.Mesh | null>>([]);
   const obstacleMeshRefs = useRef<Array<THREE.Mesh | null>>([]);
   const buoyArrowRefs = useRef<Array<THREE.Mesh | null>>([]);
   const gravArrowRefs = useRef<Array<THREE.Mesh | null>>([]);
   const probeBeaconRef = useRef<THREE.Group>(null);
+
+  // Pre-allocated ballistic 3D breaking-wave spray/mist buffers (zero GC per frame)
+  const SPRAY_COUNT = 260;
+  const sprayStateRef = useRef({
+    pos: new Float32Array(SPRAY_COUNT * 3),
+    vel: new Float32Array(SPRAY_COUNT * 3),
+    life: new Float32Array(SPRAY_COUNT),
+    maxLife: new Float32Array(SPRAY_COUNT),
+    scale: new Float32Array(SPRAY_COUNT),
+    cursor: 0,
+    lastTime: 0,
+    rng: 0x51a7c3d1,
+  });
 
   const lastStepSignal = useRef(stepSignal);
   const prevVoxelModeRef = useRef(config.voxelMode);
@@ -924,6 +1430,7 @@ function WaterLabScene({
     const wFoam = waterGeo.attributes.aFoam as THREE.BufferAttribute;
     const wSed = waterGeo.attributes.aSediment as THREE.BufferAttribute;
     const wIce = waterGeo.attributes.aIce as THREE.BufferAttribute;
+    const wVel = waterGeo.attributes.aVel as THREE.BufferAttribute;
     const gwPos = gwGeo.attributes.position as THREE.BufferAttribute;
 
     if (tPos.count !== len || wPos.count !== len) return;
@@ -947,15 +1454,30 @@ function WaterLabScene({
       lastTerrainVersionRef.current = engine.terrainVersion;
     }
 
+    const molOptics = computeMolecularDensityState({
+      waterDensityKgM3: config.waterDensity,
+      temperatureC: temp,
+    });
     skyShaderMat.uniforms.uTime.value = simTime;
     terrainShaderMat.uniforms.uTime.value = simTime;
+    terrainShaderMat.uniforms.uWaterIor.value = molOptics.refractiveIndexN;
+    terrainShaderMat.uniforms.uOpticalDensity.value = molOptics.opticalAbsorptionScale;
     waterShaderMat.uniforms.uTime.value = simTime;
     waterShaderMat.uniforms.uTempC.value = temp;
     waterShaderMat.uniforms.uWindSpeed.value = config.windSpeed;
+    waterShaderMat.uniforms.uWaterIor.value = molOptics.refractiveIndexN;
+    waterShaderMat.uniforms.uWaterF0.value = molOptics.fresnelF0;
+    waterShaderMat.uniforms.uOpticalDensity.value = molOptics.opticalAbsorptionScale;
+    waterShaderMat.uniforms.uCapillaryAmp.value = molOptics.capillaryTensionScale;
+    waterSkirtShaderMat.uniforms.uTime.value = simTime;
+    waterSkirtShaderMat.uniforms.uWaterF0.value = molOptics.fresnelF0;
+    waterSkirtShaderMat.uniforms.uOpticalDensity.value = molOptics.opticalAbsorptionScale;
 
     const terrainArr = engine.terrain;
     const initTerrainArr = engine.initialTerrain;
     const waterArr = engine.water;
+    const obsArr = engine.obstacle;
+    const obsTopArr = engine.obstacleTop;
     const gwArr = engine.groundwater;
     const sedArr = engine.sediment;
     const iceArr = engine.ice;
@@ -975,6 +1497,7 @@ function WaterLabScene({
     const wFoamArr = wFoam.array as Float32Array;
     const wSedArr = wSed.array as Float32Array;
     const wIceArr = wIce.array as Float32Array;
+    const wVelArr = wVel.array as Float32Array;
     const gwPosArr = gwPos.array as Float32Array;
 
     for (let i = 0; i < len; i++) {
@@ -1023,7 +1546,48 @@ function WaterLabScene({
       }
 
       if (showContWater) {
-        wPosArr[i3 + 1] = h > 0.006 || ice > 0.01 ? b + h + ice * 0.25 : b - 0.06;
+        const isObs = obsArr[i] !== 0;
+        const effBed = isObs && obsTopArr[i] > b ? obsTopArr[i] : b;
+        const isWetCell = h > 0.006 || ice > 0.01;
+
+        let waterY = b - 0.06;
+        let tuckedWallDepth = 0;
+
+        if (isWetCell) {
+          waterY = effBed + h + ice * 0.25 + (isObs ? 0.036 : 0);
+        } else if (isObs) {
+          // Dry obstacle vertex: tuck strictly inside the opaque concrete box at the adjacent waterline
+          // so calm/sloshing water meets vertical walls cleanly without plunging curtains or pale shore halos.
+          const gx = i % n;
+          const gz = (i - gx) / n;
+          let nbMaxY = -Infinity;
+          let nbMaxDepth = 0;
+          const tryNb = (nIdx: number) => {
+            const nh = waterArr[nIdx];
+            const nIce = iceArr[nIdx];
+            if (nh > 0.006 || nIce > 0.01) {
+              const nb = terrainArr[nIdx];
+              const nObs = obsArr[nIdx] !== 0;
+              const nEff = nObs && obsTopArr[nIdx] > nb ? obsTopArr[nIdx] : nb;
+              const ny = nEff + nh + nIce * 0.25;
+              if (ny > nbMaxY) nbMaxY = ny;
+              if (!nObs && nh > nbMaxDepth) nbMaxDepth = nh;
+            }
+          };
+          if (gx > 0) tryNb(i - 1);
+          if (gx < n - 1) tryNb(i + 1);
+          if (gz > 0) tryNb(i - n);
+          if (gz < n - 1) tryNb(i + n);
+
+          if (nbMaxY > -Infinity) {
+            waterY = Math.min(effBed - 0.05, nbMaxY);
+            // Keep full deep-water opacity right up to dry vertical walls; feather softly if cresting onto top face.
+            if (nbMaxY < effBed - 0.04) {
+              tuckedWallDepth = nbMaxDepth;
+            }
+          }
+        }
+        wPosArr[i3 + 1] = waterY;
 
         const vx = velXArr[i];
         const vz = velZArr[i];
@@ -1031,22 +1595,94 @@ function WaterLabScene({
         const vort = Math.abs(vortArr[i]);
 
         if (pbrMode) {
-          const foamVal = Math.min(1, Math.max(0, vort * 0.42 + spd * 0.09 - 0.22));
-          wDepthArr[i] = h;
+          const frLocal = spd / Math.sqrt(Math.max(0.05, config.gravity * Math.max(h, 0.01)));
+          const jumpFoam = frLocal > 0.92 ? Math.min(0.62, (frLocal - 0.92) * 0.52) : 0;
+          const baseFoam = Math.min(1, Math.max(0, vort * 0.42 + spd * 0.09 + jumpFoam - 0.20));
+          const overtopBlend = isObs && isWetCell
+            ? Math.max(0, Math.min(1, (h - 0.008) / 0.045))
+            : 0;
+          const foamVal = overtopBlend > 0
+            ? Math.min(1, baseFoam + overtopBlend * Math.min(0.68, spd * 0.30 + 0.24))
+            : baseFoam;
+          // Aerated overtopping sheet increases optical thickness so bright concrete doesn't shimmer through
+          wDepthArr[i] = isWetCell
+            ? h + overtopBlend * 0.68
+            : tuckedWallDepth;
           wFoamArr[i] = foamVal;
           wSedArr[i] = sed;
           wIceArr[i] = ice;
+          wVelArr[i * 2] = vx;
+          wVelArr[i * 2 + 1] = vz;
+        } else if (mode === 'froude') {
+          const fr = spd / Math.sqrt(Math.max(0.04, config.gravity * Math.max(h, 0.01)));
+          const elevFrac = ((waterY * 4.0) % 1 + 1) % 1;
+          const isoBand = elevFrac < 0.07 || elevFrac > 0.93 ? 0.14 : 0;
+          if (Math.abs(fr - 1.0) < 0.085) {
+            // Razor-sharp glowing critical transition isoline (Fr ≈ 1.0 hydraulic jump)
+            wColArr[i3] = 1.0;
+            wColArr[i3 + 1] = 0.96;
+            wColArr[i3 + 2] = 0.78;
+          } else if (fr < 1.0) {
+            // Subcritical: Deep Aerospace Cobalt -> Laser Cyan
+            const t = Math.min(1, fr);
+            wColArr[i3] = Math.min(1, 0.05 + t * 0.10 + isoBand);
+            wColArr[i3 + 1] = Math.min(1, 0.14 + t * 0.66 + isoBand);
+            wColArr[i3 + 2] = Math.min(1, 0.48 + t * 0.44 + isoBand);
+          } else {
+            // Supercritical Jet: Telemetry Amber -> Crimson Shock
+            const t = Math.min(1, (fr - 1.0) / 1.4);
+            wColArr[i3] = Math.min(1, 0.94 + t * 0.06);
+            wColArr[i3 + 1] = Math.max(0.14, 0.64 - t * 0.48 + isoBand * 0.5);
+            wColArr[i3 + 2] = Math.min(1, 0.10 + t * 0.14 + isoBand * 0.5);
+          }
         } else if (mode === 'pressure') {
           const pKpa = (config.waterDensity * config.gravity * h) / 1000;
           heatColor(pKpa / 18, tmpColor);
-          wColArr[i3] = tmpColor[0];
-          wColArr[i3 + 1] = tmpColor[1];
-          wColArr[i3 + 2] = tmpColor[2];
+          const elevFrac = ((waterY * 4.0) % 1 + 1) % 1;
+          const iso = elevFrac < 0.06 || elevFrac > 0.94 ? 0.12 : 0;
+          wColArr[i3] = Math.min(1, tmpColor[0] + iso);
+          wColArr[i3 + 1] = Math.min(1, tmpColor[1] + iso);
+          wColArr[i3 + 2] = Math.min(1, tmpColor[2] + iso);
         } else if (mode === 'velocity') {
           heatColor(spd * 0.32 + vort * 0.22, tmpColor);
           wColArr[i3] = tmpColor[0];
           wColArr[i3 + 1] = tmpColor[1];
           wColArr[i3 + 2] = tmpColor[2];
+        } else if (mode === 'molecular') {
+          // Calibrated H2O Molecular Number Density n(x,z) [H2O/nm³]:
+          // Ice Ih (~30.7/nm³ open hexagonal lattice) -> Pale Glacial Cyan with subtle lattice modulation
+          // Liquid (~28..43/nm³ + hydrostatic compression & wave crest energy) -> Deep Cobalt -> Laser Cyan -> Emerald-Gold (Brine)
+          // Vapor (~0.019/nm³) -> Low-density Warm Amber
+          const elevFrac = ((waterY * 4.0) % 1 + 1) % 1;
+          const isoBand = elevFrac < 0.055 || elevFrac > 0.945 ? 0.14 : 0;
+          if (config.temperatureC >= 99) {
+            // Gas / Vapor phase (~0.019 H2O/nm³)
+            wColArr[i3] = Math.min(1, 0.95 + isoBand);
+            wColArr[i3 + 1] = Math.min(1, 0.56 - Math.min(0.2, spd * 0.05) + isoBand);
+            wColArr[i3 + 2] = Math.min(1, 0.24 + isoBand);
+          } else if (ice > 0.04 || config.temperatureC <= 0) {
+            // Hexagonal Ice Ih (~30.65 H2O/nm³ — 8.3% less dense than 4°C water)
+            const hexWave = 0.5 + 0.5 * Math.sin(wPosArr[i3] * 8.0) * Math.cos(wPosArr[i3 + 2] * 8.0);
+            wColArr[i3] = Math.min(1, 0.58 + hexWave * 0.22 + isoBand);
+            wColArr[i3 + 1] = Math.min(1, 0.84 + hexWave * 0.11 + isoBand);
+            wColArr[i3 + 2] = Math.min(1, 0.98);
+          } else {
+            // Liquid H2O packing: normalized across 850..1260 kg/m³ (28.4..42.1 H2O/nm³) + local hydrostatic depth compression
+            const baseNorm = Math.max(0, Math.min(1, (config.waterDensity - 850) / 410));
+            const hydroBoost = Math.min(0.32, (h / 1.6) * 0.26 + spd * 0.03);
+            const t = Math.max(0, Math.min(1, baseNorm * 0.74 + hydroBoost));
+            if (t < 0.5) {
+              const u = t * 2;
+              wColArr[i3] = Math.min(1, 0.03 + u * 0.04 + isoBand);
+              wColArr[i3 + 1] = Math.min(1, 0.14 + u * 0.58 + isoBand);
+              wColArr[i3 + 2] = Math.min(1, 0.56 + u * 0.34 + isoBand);
+            } else {
+              const u = (t - 0.5) * 2;
+              wColArr[i3] = Math.min(1, 0.07 + u * 0.85 + isoBand);
+              wColArr[i3 + 1] = Math.min(1, 0.72 - u * 0.18 + isoBand);
+              wColArr[i3 + 2] = Math.min(1, 0.90 - u * 0.74 + isoBand);
+            }
+          }
         } else if (mode === 'erosion') {
           const sedK = Math.min(1, sed * 18);
           wColArr[i3] = 0.12 + sedK * 0.78;
@@ -1082,6 +1718,88 @@ function WaterLabScene({
       }
     }
 
+    // Overfall nappe clearance along exact obstacle box edges:
+    // Ensures coarse-grid triangles cascading off actively overtopping walls clear the sharp concrete corners.
+    if (showContWater && engine.obstacleBoxes.length > 0) {
+      const invWorld = (n - 1) / WORLD_SIZE;
+      const halfW = WORLD_SIZE * 0.5;
+      for (const box of engine.obstacleBoxes) {
+        if (box.blocksFlow === false) continue;
+        const minX = box.x - box.width * 0.5;
+        const maxX = box.x + box.width * 0.5;
+        const minZ = box.z - box.depth * 0.5;
+        const maxZ = box.z + box.depth * 0.5;
+        const crestY = (box.yBase !== undefined ? box.yBase : -0.1) + box.height;
+        const clearanceY = crestY + 0.032;
+
+        const gx0 = Math.max(0, Math.floor((minX + halfW) * invWorld) - 1);
+        const gx1 = Math.min(n - 1, Math.ceil((maxX + halfW) * invWorld) + 1);
+        const gz0 = Math.max(0, Math.floor((minZ + halfW) * invWorld) - 1);
+        const gz1 = Math.min(n - 1, Math.ceil((maxZ + halfW) * invWorld) + 1);
+
+        for (let gz = gz0; gz <= gz1; gz++) {
+          const wz = (gz / (n - 1) - 0.5) * WORLD_SIZE;
+          for (let gx = gx0; gx <= gx1; gx++) {
+            const idx = gz * n + gx;
+            if (obsArr[idx] !== 0) continue;
+            const wx = (gx / (n - 1) - 0.5) * WORLD_SIZE;
+
+            let liftedY = wPosArr[idx * 3 + 1];
+            let wasLifted = false;
+            for (let dz = -1; dz <= 1; dz++) {
+              const nz = gz + dz;
+              if (nz < 0 || nz >= n) continue;
+              const nWz = (nz / (n - 1) - 0.5) * WORLD_SIZE;
+              if (nWz < minZ - 1e-4 || nWz > maxZ + 1e-4) continue;
+              for (let dx = -1; dx <= 1; dx++) {
+                if (dx === 0 && dz === 0) continue;
+                const nx = gx + dx;
+                if (nx < 0 || nx >= n) continue;
+                const nIdx = nz * n + nx;
+                if (obsArr[nIdx] === 0) continue;
+                if (waterArr[nIdx] <= 0.006 && iceArr[nIdx] <= 0.01) continue;
+                const nWx = (nx / (n - 1) - 0.5) * WORLD_SIZE;
+                if (nWx < minX - 1e-4 || nWx > maxX + 1e-4) continue;
+
+                const yIn = wPosArr[nIdx * 3 + 1];
+                if (yIn < crestY + 0.02) continue;
+
+                // Exact ray-AABB exit fraction tEdge in (0, 1] along segment (inside -> outside)
+                let tEdge = 1.0;
+                const dxSeg = wx - nWx;
+                const dzSeg = wz - nWz;
+                if (dxSeg > 1e-6 && wx > maxX) {
+                  tEdge = Math.min(tEdge, (maxX - nWx) / dxSeg);
+                } else if (dxSeg < -1e-6 && wx < minX) {
+                  tEdge = Math.min(tEdge, (minX - nWx) / dxSeg);
+                }
+                if (dzSeg > 1e-6 && wz > maxZ) {
+                  tEdge = Math.min(tEdge, (maxZ - nWz) / dzSeg);
+                } else if (dzSeg < -1e-6 && wz < minZ) {
+                  tEdge = Math.min(tEdge, (minZ - nWz) / dzSeg);
+                }
+
+                const tClamped = Math.max(0.08, Math.min(0.98, tEdge));
+                const reqY = Math.min(yIn, (clearanceY - yIn * (1 - tClamped)) / tClamped);
+                if (reqY > liftedY) {
+                  liftedY = reqY;
+                  wasLifted = true;
+                }
+              }
+            }
+
+            if (wasLifted) {
+              wPosArr[idx * 3 + 1] = liftedY;
+              if (pbrMode) {
+                wDepthArr[idx] = Math.max(wDepthArr[idx], 0.58);
+                wFoamArr[idx] = Math.max(wFoamArr[idx], 0.44);
+              }
+            }
+          }
+        }
+      }
+    }
+
     const twoDx = (2 * WORLD_SIZE) / (n - 1);
 
     if (pbrMode) {
@@ -1108,11 +1826,12 @@ function WaterLabScene({
         wFoam.needsUpdate = true;
         wSed.needsUpdate = true;
         wIce.needsUpdate = true;
+        wVel.needsUpdate = true;
       } else {
         wCol.needsUpdate = true;
       }
       computeFastNormals(n, twoDx, wPosArr, waterGeo.attributes.normal as THREE.BufferAttribute);
-      updatePerimeterSkirt(waterSkirtGeo, n, terrainArr, waterArr, -0.2);
+      updatePerimeterSkirt(waterSkirtGeo, n, terrainArr, waterArr, -0.2, obsArr, obsTopArr);
     }
 
     // Sync 3D Velocity Vector Field (Scientific Flow Instrument)
@@ -1135,7 +1854,7 @@ function WaterLabScene({
             dummyObj.position.set(0, -100, 0);
             dummyObj.scale.setScalar(0.001);
           } else {
-            const surfY = engine.terrain[idx] + h + 0.14;
+            const surfY = engine.getEffectiveBed(idx) + h + 0.14;
             dummyObj.position.set(wx, surfY, wz);
             const yaw = Math.atan2(vx, vz);
             dummyObj.rotation.set(Math.PI * 0.5, yaw, 0);
@@ -1187,13 +1906,23 @@ function WaterLabScene({
         if (mode === 'pressure') {
           heatColor(ps.pressure[i] / 14000, tmpColor);
           threeColor.setRGB(tmpColor[0], tmpColor[1], tmpColor[2]);
-        } else if (mode === 'velocity') {
+        } else if (mode === 'velocity' || mode === 'froude') {
           const vx = vel[i3];
           const vy = vel[i3 + 1];
           const vz = vel[i3 + 2];
           const spd = Math.sqrt(vx * vx + vy * vy + vz * vz);
-          heatColor(spd / 4.5, tmpColor);
-          threeColor.setRGB(tmpColor[0], tmpColor[1], tmpColor[2]);
+          if (mode === 'froude') {
+            const fr = spd / Math.sqrt(Math.max(0.25, config.gravity * 0.45));
+            if (Math.abs(fr - 1.0) < 0.1) threeColor.setRGB(1.0, 0.96, 0.78);
+            else if (fr < 1.0) threeColor.setRGB(0.06 + fr * 0.12, 0.2 + fr * 0.62, 0.56 + fr * 0.36);
+            else {
+              const t = Math.min(1, (fr - 1.0) / 1.4);
+              threeColor.setRGB(0.95 + t * 0.05, Math.max(0.15, 0.62 - t * 0.45), 0.12);
+            }
+          } else {
+            heatColor(spd / 4.5, tmpColor);
+            threeColor.setRGB(tmpColor[0], tmpColor[1], tmpColor[2]);
+          }
         } else if (ps.phaseState[i] === 1) {
           threeColor.setRGB(0.76, 0.93, 1.0); // Ice
         } else if (ps.phaseState[i] === 2) {
@@ -1293,7 +2022,7 @@ function WaterLabScene({
       if (vInst.instanceColor) vInst.instanceColor.needsUpdate = true;
     }
 
-    // Sync Floating Bodies
+    // Sync Floating Bodies & Dynamic Speed-Reactive Wake Rings
     if (config.buoyancyEnabled) {
       for (let i = 0; i < engine.bodies.length; i++) {
         const b = engine.bodies[i];
@@ -1301,6 +2030,15 @@ function WaterLabScene({
         if (grp) {
           grp.position.set(b.x, b.y, b.z);
           grp.rotation.set(b.rotX, 0, b.rotZ);
+        }
+        const wake = bodyWakeRefs.current[i];
+        if (wake) {
+          const bSpeed = Math.hypot(b.vx, b.vz);
+          const pulse = 1 + 0.14 * Math.sin(engine.time * 4.5 + i * 1.7);
+          const wakeScale = (0.9 + Math.min(0.85, bSpeed * 0.42)) * pulse;
+          wake.scale.set(wakeScale, wakeScale, 1);
+          const wMat = wake.material as THREE.MeshBasicMaterial;
+          wMat.opacity = b.buoyancyForceN > 1 ? Math.min(0.36, 0.09 + bSpeed * 0.22) : 0;
         }
         const bArrow = buoyArrowRefs.current[i];
         if (bArrow) {
@@ -1315,6 +2053,120 @@ function WaterLabScene({
           gArrow.position.y = -(b.size * 0.5 + s * 0.45);
         }
       }
+    }
+
+    // Update 3D Ballistic Breaking-Wave Spray & Gischt InstancedMesh (zero allocations)
+    const sprayMesh = sprayInstancedRef.current;
+    if (sprayMesh) {
+      const sp = sprayStateRef.current;
+      const dtRaw = engine.time - sp.lastTime;
+      const dtSpray = dtRaw > 0 && dtRaw < 0.15 ? dtRaw : 0.016;
+      sp.lastTime = engine.time;
+      const nextRand = () => {
+        let x = sp.rng;
+        x ^= x << 13;
+        x ^= x >>> 17;
+        x ^= x << 5;
+        sp.rng = x >>> 0;
+        return (sp.rng & 0xffff) / 65535;
+      };
+
+      const enableSpray = !particleMode && config.temperatureC > 0 && config.temperatureC < 96;
+      const grav = Math.max(1.5, config.gravity);
+      const windRad = (config.windAngle * Math.PI) / 180;
+      const windAx = Math.cos(windRad) * config.windSpeed * 0.18;
+      const windAz = Math.sin(windRad) * config.windSpeed * 0.18;
+
+      if (enableSpray) {
+        const stride = Math.max(2, Math.floor(n / 18));
+        const halfW = WORLD_SIZE * 0.5;
+        const cellW = WORLD_SIZE / (n - 1);
+        let spawnedThisStep = 0;
+        const maxSpawn = 16;
+
+        for (let gz = 1; gz < n - 1 && spawnedThisStep < maxSpawn; gz += stride) {
+          const row = gz * n;
+          for (let gx = 1; gx < n - 1 && spawnedThisStep < maxSpawn; gx += stride) {
+            const idx = row + gx;
+            const d = engine.water[idx];
+            if (d < 0.035) continue;
+            const vx = engine.velX[idx];
+            const vz = engine.velZ[idx];
+            const spd = Math.hypot(vx, vz);
+            const c = Math.sqrt(Math.max(0.05, grav * d));
+            const fr = spd / c;
+            const eta = engine.terrain[idx] + d;
+            const slope =
+              Math.abs(eta - (engine.terrain[idx - 1] + engine.water[idx - 1])) +
+              Math.abs(eta - (engine.terrain[idx - n] + engine.water[idx - n]));
+
+            if ((fr > 0.85 && spd > 1.05) || slope > 0.34) {
+              const slot = sp.cursor;
+              sp.cursor = (sp.cursor + 1) % SPRAY_COUNT;
+              const o3 = slot * 3;
+              sp.pos[o3] = gx * cellW - halfW + (nextRand() - 0.5) * cellW;
+              sp.pos[o3 + 1] = eta + 0.04 + nextRand() * 0.1;
+              sp.pos[o3 + 2] = gz * cellW - halfW + (nextRand() - 0.5) * cellW;
+              sp.vel[o3] = vx * 0.65 + (nextRand() - 0.5) * 1.1;
+              sp.vel[o3 + 1] = 1.05 + Math.min(2.6, spd * 0.45 + slope * 1.4) + nextRand() * 0.9;
+              sp.vel[o3 + 2] = vz * 0.65 + (nextRand() - 0.5) * 1.1;
+              const ml = 0.38 + nextRand() * 0.52;
+              sp.life[slot] = ml;
+              sp.maxLife[slot] = ml;
+              sp.scale[slot] = 0.55 + nextRand() * 0.95;
+              spawnedThisStep++;
+            }
+          }
+        }
+      }
+
+      const matArr = sprayMesh.instanceMatrix.array as Float32Array;
+      for (let i = 0; i < SPRAY_COUNT; i++) {
+        const o16 = i * 16;
+        if (!enableSpray || sp.life[i] <= 0) {
+          matArr[o16] = 0;
+          matArr[o16 + 5] = 0;
+          matArr[o16 + 10] = 0;
+          matArr[o16 + 12] = 0;
+          matArr[o16 + 13] = -80;
+          matArr[o16 + 14] = 0;
+          matArr[o16 + 15] = 1;
+          continue;
+        }
+        sp.life[i] -= dtSpray;
+        const o3 = i * 3;
+        sp.vel[o3] = sp.vel[o3] * 0.97 + windAx * dtSpray;
+        sp.vel[o3 + 1] -= grav * 0.55 * dtSpray;
+        sp.vel[o3 + 2] = sp.vel[o3 + 2] * 0.97 + windAz * dtSpray;
+        sp.pos[o3] += sp.vel[o3] * dtSpray;
+        sp.pos[o3 + 1] += sp.vel[o3 + 1] * dtSpray;
+        sp.pos[o3 + 2] += sp.vel[o3 + 2] * dtSpray;
+
+        if (sp.pos[o3 + 1] < 0.02 || Math.abs(sp.pos[o3]) > WORLD_SIZE * 0.52 || Math.abs(sp.pos[o3 + 2]) > WORLD_SIZE * 0.52) {
+          sp.life[i] = 0;
+        }
+        const lifeT = Math.max(0, sp.life[i] / Math.max(0.05, sp.maxLife[i]));
+        const s = sp.scale[i] * Math.sin(lifeT * Math.PI);
+        const vyStretch = 1 + Math.min(1.4, Math.abs(sp.vel[o3 + 1]) * 0.25);
+
+        matArr[o16] = s;
+        matArr[o16 + 1] = 0;
+        matArr[o16 + 2] = 0;
+        matArr[o16 + 3] = 0;
+        matArr[o16 + 4] = 0;
+        matArr[o16 + 5] = s * vyStretch;
+        matArr[o16 + 6] = 0;
+        matArr[o16 + 7] = 0;
+        matArr[o16 + 8] = 0;
+        matArr[o16 + 9] = 0;
+        matArr[o16 + 10] = s;
+        matArr[o16 + 11] = 0;
+        matArr[o16 + 12] = sp.pos[o3];
+        matArr[o16 + 13] = sp.pos[o3 + 1];
+        matArr[o16 + 14] = sp.pos[o3 + 2];
+        matArr[o16 + 15] = 1;
+      }
+      sprayMesh.instanceMatrix.needsUpdate = true;
     }
 
     // Sync Visual Auxiliary Particles (always show rising steam when >= 86°C)
@@ -1402,7 +2254,7 @@ function WaterLabScene({
       handCursorMeshRef.current.visible = hc.active;
       if (hc.active) {
         const idx = engine.worldToIndex(hc.x, hc.z);
-        const surfY = engine.terrain[idx] + engine.water[idx] + 0.25;
+        const surfY = engine.getEffectiveBed(idx) + engine.water[idx] + 0.25;
         handCursorMeshRef.current.position.set(hc.x, surfY, hc.z);
       }
     }
@@ -1412,7 +2264,33 @@ function WaterLabScene({
   const lastSyncedTerrainRef = useRef(-1);
   const lastSyncedVoxelsRef = useRef(-1);
 
-  useFrame(() => {
+  useFrame((_state, delta) => {
+    const dt = Math.min(delta, 0.05);
+    const trans = camTransitionRef.current;
+    if (trans.active) {
+      const lambda = isSoftwareGl ? 18 : 7.5;
+      camera.position.x = THREE.MathUtils.damp(camera.position.x, trans.pos.x, lambda, dt);
+      camera.position.y = THREE.MathUtils.damp(camera.position.y, trans.pos.y, lambda, dt);
+      camera.position.z = THREE.MathUtils.damp(camera.position.z, trans.pos.z, lambda, dt);
+      const ctrl = orbitRef.current;
+      if (ctrl && ctrl.target) {
+        ctrl.target.x = THREE.MathUtils.damp(ctrl.target.x, trans.target.x, lambda, dt);
+        ctrl.target.y = THREE.MathUtils.damp(ctrl.target.y, trans.target.y, lambda, dt);
+        ctrl.target.z = THREE.MathUtils.damp(ctrl.target.z, trans.target.z, lambda, dt);
+        ctrl.update();
+      } else {
+        camera.lookAt(trans.target);
+      }
+      if (camera.position.distanceToSquared(trans.pos) < 0.0025) {
+        camera.position.copy(trans.pos);
+        if (ctrl && ctrl.target) {
+          ctrl.target.copy(trans.target);
+          ctrl.update();
+        }
+        trans.active = false;
+      }
+    }
+
     const engine = engineRef.current;
     const needsSync =
       meshDirtyRef.current ||
@@ -1427,6 +2305,46 @@ function WaterLabScene({
       syncMeshes(engine);
       meshDirtyRef.current = false;
     }
+
+    // Real-time screen-space refraction pass (renders opaque underwater world before water surface)
+    const captureRefractionPass = () => {
+      if (config.renderMode !== 'pbr' || particleMode || config.voxelMode) return;
+      const wMesh = waterMeshRef.current;
+      const sMesh = waterSkirtMeshRef.current;
+      const domW = gl.domElement.width;
+      const domH = gl.domElement.height;
+      if (domW < 8 || domH < 8) return;
+
+      const rtScale = isSoftwareGl ? 0.68 : 1.0;
+      const rtW = Math.max(128, Math.floor(domW * rtScale));
+      const rtH = Math.max(128, Math.floor(domH * rtScale));
+      if (refractRT.width !== rtW || refractRT.height !== rtH) {
+        refractRT.setSize(rtW, rtH);
+      }
+
+      waterShaderMat.uniforms.uResolution.value.set(domW, domH);
+      waterSkirtShaderMat.uniforms.uResolution.value.set(domW, domH);
+
+      const prevWaterVis = wMesh ? wMesh.visible : false;
+      const prevSkirtVis = sMesh ? sMesh.visible : false;
+      if (wMesh) wMesh.visible = false;
+      if (sMesh) sMesh.visible = false;
+
+      const prevRT = gl.getRenderTarget();
+      gl.setRenderTarget(refractRT);
+      gl.clear();
+      gl.render(scene, camera);
+      gl.setRenderTarget(prevRT);
+
+      if (wMesh) wMesh.visible = prevWaterVis;
+      if (sMesh) sMesh.visible = prevSkirtVis;
+
+      waterShaderMat.uniforms.uHasRefraction.value = 1;
+      waterSkirtShaderMat.uniforms.uHasRefraction.value = 1;
+    };
+
+    captureRefractionPassRef.current = captureRefractionPass;
+    captureRefractionPass();
   });
 
   const handleInteraction = (e: ThreeEvent<PointerEvent>, buttonOverride?: number) => {
@@ -1522,8 +2440,11 @@ function WaterLabScene({
 
   return (
     <>
-      <color attach="background" args={[isPbr ? '#8db4d8' : '#060b14']} />
-      <fog attach="fog" args={[isPbr ? '#b8d2ea' : '#060b14', isPbr ? 24 : 18, isPbr ? 68 : 36]} />
+      <color attach="background" args={[isPbr ? skySpec.backgroundHex : '#060b14']} />
+      <fog
+        attach="fog"
+        args={[isPbr ? skySpec.fogHex : '#060b14', isPbr ? 22 : 18, isPbr ? 66 : 36]}
+      />
 
       {/* Photorealistic Atmospheric Sky Dome (Rayleigh + Mie + Drifting Clouds) */}
       {isPbr && (
@@ -1532,16 +2453,23 @@ function WaterLabScene({
         </mesh>
       )}
 
-      {/* Photographic Golden-Daylight Rig */}
-      <ambientLight intensity={isPbr ? 0.28 : 0.5} color={isPbr ? '#dbeafe' : '#cbd5e1'} />
+      {/* Dynamic Time-of-Day Daylight / Sunset / Night Lighting Rig */}
+      <ambientLight
+        intensity={isPbr ? skySpec.ambientIntensity : 0.5}
+        color={isPbr ? skySpec.ambientColor : '#cbd5e1'}
+      />
       <hemisphereLight
-        args={[isPbr ? '#a8d8ff' : '#7dd3fc', isPbr ? '#42392f' : '#1e293b', isPbr ? 0.92 : 0.65]}
+        args={[
+          isPbr ? skySpec.hemiSkyColor : '#7dd3fc',
+          isPbr ? skySpec.hemiGroundColor : '#1e293b',
+          isPbr ? skySpec.hemiIntensity : 0.65,
+        ]}
       />
       <directionalLight
-        position={[12, 8.2, 9.5]}
-        intensity={isPbr ? 2.75 : 1.65}
-        color={isPbr ? '#fff0d4' : '#f8fafc'}
-        castShadow={isPbr}
+        position={[skySpec.sunLightPos[0], skySpec.sunLightPos[1], skySpec.sunLightPos[2]]}
+        intensity={isPbr ? skySpec.sunIntensity : 1.65}
+        color={isPbr ? skySpec.sunColor : '#f8fafc'}
+        castShadow={isPbr && !isSoftwareGl}
         shadow-mapSize-width={512}
         shadow-mapSize-height={512}
         shadow-camera-near={1}
@@ -1554,8 +2482,8 @@ function WaterLabScene({
       />
       <pointLight
         position={[-7, 6, -6]}
-        intensity={isPbr ? 0.52 : 0.9}
-        color={isPbr ? '#93c5fd' : '#38bdf8'}
+        intensity={isPbr ? skySpec.rimLightIntensity : 0.9}
+        color={isPbr ? skySpec.rimLightColor : '#38bdf8'}
       />
 
       {/* Tilting Basin Group: Visual tilt matches physical lateral gravity */}
@@ -1570,8 +2498,8 @@ function WaterLabScene({
             opacity={isPbr ? 0.35 : 0.45}
           />
         </lineSegments>
-        <mesh>
-          <boxGeometry args={[WORLD_SIZE + 0.06, 2.78, WORLD_SIZE + 0.06]} />
+        <mesh renderOrder={1}>
+          <boxGeometry args={[WORLD_SIZE + 0.10, 2.78, WORLD_SIZE + 0.10]} />
           <meshStandardMaterial
             color="#e0f2fe"
             transparent
@@ -1588,12 +2516,12 @@ function WaterLabScene({
       <mesh position={[0, -0.35, 0]} receiveShadow>
         <boxGeometry args={[WORLD_SIZE + 0.16, 0.44, WORLD_SIZE + 0.16]} />
         <meshStandardMaterial
-          color={isPbr ? '#384454' : '#0f172a'}
+          color={isPbr ? '#9aa8b8' : '#0f172a'}
           map={isPbr ? steelTex.map : undefined}
           normalMap={isPbr ? steelTex.normalMap : undefined}
-          normalScale={[0.55, 0.55]}
+          normalScale={[0.6, 0.6]}
           roughnessMap={isPbr ? steelTex.roughnessMap : undefined}
-          roughness={isPbr ? 0.9 : 0.42}
+          roughness={isPbr ? 0.92 : 0.42}
           metalness={isPbr ? 0.72 : 0.58}
         />
       </mesh>
@@ -1608,16 +2536,18 @@ function WaterLabScene({
           >
             <planeGeometry args={[120, 120]} />
           </mesh>
-          <ContactShadows
-            position={[0, -0.57, 0]}
-            opacity={0.52}
-            scale={22}
-            blur={2.1}
-            far={4}
-            frames={1}
-            resolution={256}
-            color="#0a121e"
-          />
+          {!isSoftwareGl && (
+            <ContactShadows
+              position={[0, -0.57, 0]}
+              opacity={0.52}
+              scale={22}
+              blur={2.1}
+              far={4}
+              frames={1}
+              resolution={256}
+              color="#0a121e"
+            />
+          )}
         </>
       )}
 
@@ -1645,7 +2575,7 @@ function WaterLabScene({
       {!config.voxelMode && !isWireframe && (
         <mesh geometry={terrainSkirtGeo} receiveShadow>
           <meshStandardMaterial
-            color={isPbr ? '#8a7a68' : '#1e293b'}
+            color={isPbr ? '#e5dfd6' : '#1e293b'}
             map={isPbr ? activeRockTex.map : undefined}
             normalMap={isPbr ? activeRockTex.normalMap : undefined}
             normalScale={[1.35, 1.35]}
@@ -1670,12 +2600,14 @@ function WaterLabScene({
         </mesh>
       )}
 
-      {/* Continuous Water Mesh (SWE & Gerstner): Optical GLSL Shader in PBR, Diagnostic Material otherwise */}
+      {/* Continuous Water Mesh (SWE & Gerstner): Real Snell Optical Shader in PBR, Diagnostic Material otherwise */}
       {!particleMode && !config.voxelMode && (
         <>
           <mesh
+            ref={waterMeshRef}
             geometry={waterGeo}
             material={config.renderMode === 'pbr' ? waterShaderMat : undefined}
+            renderOrder={2}
             onPointerDown={handleMeshPointerDown}
             onPointerUp={handleMeshPointerUp}
             onPointerMove={handleMeshPointerMove}
@@ -1694,23 +2626,30 @@ function WaterLabScene({
                 roughness={0.48}
                 metalness={0.04}
                 wireframe={isWireframe}
-                side={THREE.DoubleSide}
+                side={THREE.FrontSide}
               />
             )}
           </mesh>
 
-          {/* Translucent Water Volume Cross-Section pressing against Tank Glass */}
+          {/* Optical Water Volume Cross-Section pressing against Tank Acrylic Wall */}
           {!isWireframe && (
-            <mesh geometry={waterSkirtGeo}>
-              <meshStandardMaterial
-                color={isPbr ? '#0c5c78' : '#0284c7'}
-                transparent
-                opacity={isPbr ? 0.54 : 0.42}
-                roughness={0.12}
-                metalness={0.15}
-                depthWrite={false}
-                side={THREE.DoubleSide}
-              />
+            <mesh
+              ref={waterSkirtMeshRef}
+              geometry={waterSkirtGeo}
+              material={isPbr ? waterSkirtShaderMat : undefined}
+              renderOrder={3}
+            >
+              {!isPbr && (
+                <meshStandardMaterial
+                  color="#0284c7"
+                  transparent
+                  opacity={0.44}
+                  roughness={0.14}
+                  metalness={0.12}
+                  depthWrite={false}
+                  side={THREE.FrontSide}
+                />
+              )}
             </mesh>
           )}
         </>
@@ -1734,12 +2673,29 @@ function WaterLabScene({
           ref={fluidInstancedRef}
           args={[undefined, undefined, config.particleCount]}
         >
-          <sphereGeometry args={[1, 8, 8]} />
-          <meshStandardMaterial
-            roughness={config.renderMode === 'pbr' ? 0.14 : 0.55}
-            metalness={config.renderMode === 'pbr' ? 0.16 : 0.04}
-            wireframe={isWireframe}
-          />
+          <sphereGeometry args={[1, 10, 10]} />
+          {config.renderMode === 'pbr' ? (
+            <meshPhysicalMaterial
+              roughness={0.04}
+              metalness={0.04}
+              clearcoat={1.0}
+              clearcoatRoughness={0.04}
+              ior={computeLorentzLorenzIor(
+                config.waterDensity,
+                config.temperatureC <= 0 ? 'ice' : config.temperatureC >= 100 ? 'vapor' : 'liquid',
+              )}
+              reflectivity={0.92}
+              transparent
+              opacity={0.86}
+              wireframe={isWireframe}
+            />
+          ) : (
+            <meshStandardMaterial
+              roughness={0.55}
+              metalness={0.04}
+              wireframe={isWireframe}
+            />
+          )}
         </instancedMesh>
       )}
 
@@ -1776,18 +2732,18 @@ function WaterLabScene({
               : activeConcreteTex;
           const matColor = isDeck
             ? isPbr
-              ? '#e2e8f0'
+              ? '#eaedf1'
               : '#334155'
             : isRailing
               ? isPbr
-                ? '#e2e8f0'
+                ? '#e6edf4'
                 : '#64748b'
               : isSteel
                 ? isPbr
-                  ? '#94a3b8'
+                  ? '#c2cdd8'
                   : '#334155'
                 : isPbr
-                  ? '#f1f5f9'
+                  ? '#d4dce4'
                   : '#334155';
           return (
             <mesh
@@ -1828,85 +2784,218 @@ function WaterLabScene({
           >
             {body.id === 'buoy' ? (
               <group>
-                {/* Maritime Buoy Lower Hull */}
-                <mesh>
+                {/* 1. Flared Steel Buoyancy Hull */}
+                <mesh position={[0, -body.size * 0.04, 0]}>
                   <cylinderGeometry
-                    args={[body.size * 0.44, body.size * 0.52, body.size * 0.72, 24]}
+                    args={[body.size * 0.48, body.size * 0.38, body.size * 0.62, 24]}
                   />
                   <meshStandardMaterial
-                    color="#d9461f"
+                    color="#c93c1c"
                     normalMap={isPbr ? steelTex.normalMap : undefined}
                     normalScale={[0.45, 0.45]}
                     roughnessMap={isPbr ? steelTex.roughnessMap : undefined}
-                    roughness={isPbr ? 0.85 : 0.34}
-                    metalness={0.55}
+                    roughness={isPbr ? 0.68 : 0.38}
+                    metalness={0.48}
                   />
                 </mesh>
-                {/* Reflective White Safety Collar */}
-                <mesh position={[0, body.size * 0.36, 0]}>
+                {/* 2. Vulcanized Black Matte Rubber Fender Collar */}
+                <mesh position={[0, body.size * 0.16, 0]} rotation={[Math.PI / 2, 0, 0]}>
+                  <torusGeometry args={[body.size * 0.49, body.size * 0.085, 12, 28]} />
+                  <meshStandardMaterial color="#1b212b" roughness={0.88} metalness={0.06} />
+                </mesh>
+                {/* 3. Reflective White Safety Ring */}
+                <mesh position={[0, body.size * 0.32, 0]}>
                   <cylinderGeometry
-                    args={[body.size * 0.36, body.size * 0.44, body.size * 0.18, 24]}
+                    args={[body.size * 0.38, body.size * 0.46, body.size * 0.16, 24]}
                   />
-                  <meshStandardMaterial
-                    color="#f1f5f9"
-                    normalMap={isPbr ? steelTex.normalMap : undefined}
-                    normalScale={[0.3, 0.3]}
-                    roughness={0.28}
-                    metalness={0.25}
-                  />
+                  <meshStandardMaterial color="#f1f5f9" roughness={0.26} metalness={0.18} />
                 </mesh>
-                {/* Steel Instrument Mast */}
-                <mesh position={[0, body.size * 0.68, 0]}>
-                  <cylinderGeometry args={[0.028, 0.036, body.size * 0.55, 10]} />
+                {/* 4. Galvanized Steel Deck Plate */}
+                <mesh position={[0, body.size * 0.42, 0]}>
+                  <cylinderGeometry args={[body.size * 0.40, body.size * 0.40, 0.04, 20]} />
                   <meshStandardMaterial
-                    color="#cbd5e1"
+                    color="#94a3b8"
                     map={isPbr ? steelTex.map : undefined}
-                    normalMap={isPbr ? steelTex.normalMap : undefined}
-                    roughnessMap={isPbr ? steelTex.roughnessMap : undefined}
-                    roughness={0.8}
-                    metalness={0.88}
+                    roughness={0.38}
+                    metalness={0.84}
                   />
                 </mesh>
-                {/* Navigation Beacon Light */}
-                <mesh position={[0, body.size * 0.98, 0]}>
-                  <sphereGeometry args={[0.065, 12, 12]} />
+                {/* 5-7. Tripod Lattice Instrument Tower (3 Angled Steel Struts) */}
+                {[0, 1, 2].map((leg) => {
+                  const a = (leg * Math.PI * 2) / 3;
+                  return (
+                    <mesh
+                      key={leg}
+                      position={[
+                        Math.cos(a) * body.size * 0.16,
+                        body.size * 0.72,
+                        Math.sin(a) * body.size * 0.16,
+                      ]}
+                      rotation={[Math.sin(a) * 0.22, 0, -Math.cos(a) * 0.22]}
+                    >
+                      <cylinderGeometry args={[0.018, 0.024, body.size * 0.64, 8]} />
+                      <meshStandardMaterial color="#cbd5e1" roughness={0.28} metalness={0.88} />
+                    </mesh>
+                  );
+                })}
+                {/* 8. Tilted Photovoltaic Solar Cap */}
+                <mesh position={[0, body.size * 1.02, 0]} rotation={[0.18, 0.4, 0]}>
+                  <boxGeometry args={[body.size * 0.34, 0.03, body.size * 0.28]} />
+                  <meshStandardMaterial color="#0f2b4c" roughness={0.14} metalness={0.45} />
+                </mesh>
+                {/* 9. Fresnel Navigation Beacon Lens */}
+                <mesh position={[0, body.size * 1.12, 0]}>
+                  <sphereGeometry args={[0.068, 14, 14]} />
                   <meshStandardMaterial
                     color="#fbbf24"
                     emissive="#f59e0b"
-                    emissiveIntensity={2.2}
+                    emissiveIntensity={2.4}
+                    roughness={0.12}
                     toneMapped={false}
                   />
                 </mesh>
               </group>
             ) : body.id === 'ice' ? (
-              <mesh>
-                <boxGeometry args={[body.size, body.size * 0.85, body.size]} />
-                <meshStandardMaterial
-                  color="#dff5ff"
-                  map={isPbr ? iceTex.map : undefined}
-                  normalMap={isPbr ? iceTex.normalMap : undefined}
-                  normalScale={[0.9, 0.9]}
-                  roughnessMap={isPbr ? iceTex.roughnessMap : undefined}
-                  roughness={isPbr ? 0.9 : 0.14}
-                  metalness={0.08}
-                  transparent
-                  opacity={0.86}
-                />
-              </mesh>
+              <group>
+                {/* 1. Broad Submerged Glacial Ice Shelf */}
+                <mesh position={[0, -body.size * 0.08, 0]} rotation={[0, 0.35, 0]}>
+                  <cylinderGeometry args={[body.size * 0.56, body.size * 0.64, body.size * 0.48, 7]} />
+                  <meshStandardMaterial
+                    color="#b8e9ff"
+                    map={isPbr ? iceTex.map : undefined}
+                    normalMap={isPbr ? iceTex.normalMap : undefined}
+                    normalScale={[0.85, 0.85]}
+                    roughness={0.16}
+                    metalness={0.08}
+                    transparent
+                    opacity={0.86}
+                  />
+                </mesh>
+                {/* 2. Fractured Crystalline Upper Ridge */}
+                <mesh position={[body.size * 0.06, body.size * 0.18, -body.size * 0.04]} scale={[1.1, 0.58, 0.92]}>
+                  <dodecahedronGeometry args={[body.size * 0.42, 0]} />
+                  <meshStandardMaterial
+                    color="#dff6ff"
+                    map={isPbr ? iceTex.map : undefined}
+                    roughness={0.12}
+                    metalness={0.1}
+                    transparent
+                    opacity={0.9}
+                  />
+                </mesh>
+                {/* 3. Frosted Matte Snow Cap */}
+                <mesh position={[0, body.size * 0.34, 0]}>
+                  <cylinderGeometry args={[body.size * 0.36, body.size * 0.48, body.size * 0.12, 7]} />
+                  <meshStandardMaterial color="#f1f8ff" roughness={0.82} metalness={0.02} />
+                </mesh>
+              </group>
             ) : (
-              <mesh>
-                <boxGeometry args={[body.size, body.size, body.size]} />
-                <meshStandardMaterial
-                  color={isPbr ? '#f3dfc6' : body.color}
-                  map={isPbr ? woodTex.map : undefined}
-                  normalMap={isPbr ? woodTex.normalMap : undefined}
-                  normalScale={[0.95, 0.95]}
-                  roughnessMap={isPbr ? woodTex.roughnessMap : undefined}
-                  roughness={isPbr ? 1.0 : 0.76}
-                  metalness={0.04}
-                />
-              </mesh>
+              <group>
+                {/* 1. Recessed Oak Plank Core */}
+                <mesh>
+                  <boxGeometry args={[body.size * 0.92, body.size * 0.92, body.size * 0.92]} />
+                  <meshStandardMaterial
+                    color={isPbr ? '#e8cfa9' : body.color}
+                    map={isPbr ? woodTex.map : undefined}
+                    normalMap={isPbr ? woodTex.normalMap : undefined}
+                    normalScale={[1.0, 1.0]}
+                    roughnessMap={isPbr ? woodTex.roughnessMap : undefined}
+                    roughness={isPbr ? 0.92 : 0.78}
+                    metalness={0.04}
+                  />
+                </mesh>
+                {/* 2-5. Outer Timber Frame Battens (Top/Bottom Perimeter Rails) */}
+                {[-1, 1].map((ySign) => (
+                  <group key={ySign} position={[0, ySign * body.size * 0.44, 0]}>
+                    <mesh position={[0, 0, body.size * 0.45]}>
+                      <boxGeometry args={[body.size * 1.02, body.size * 0.14, body.size * 0.12]} />
+                      <meshStandardMaterial
+                        color="#9b6e42"
+                        map={isPbr ? woodTex.map : undefined}
+                        roughness={0.84}
+                        metalness={0.04}
+                      />
+                    </mesh>
+                    <mesh position={[0, 0, -body.size * 0.45]}>
+                      <boxGeometry args={[body.size * 1.02, body.size * 0.14, body.size * 0.12]} />
+                      <meshStandardMaterial
+                        color="#9b6e42"
+                        map={isPbr ? woodTex.map : undefined}
+                        roughness={0.84}
+                        metalness={0.04}
+                      />
+                    </mesh>
+                    <mesh position={[body.size * 0.45, 0, 0]}>
+                      <boxGeometry args={[body.size * 0.12, body.size * 0.14, body.size * 0.94]} />
+                      <meshStandardMaterial
+                        color="#9b6e42"
+                        map={isPbr ? woodTex.map : undefined}
+                        roughness={0.84}
+                        metalness={0.04}
+                      />
+                    </mesh>
+                    <mesh position={[-body.size * 0.45, 0, 0]}>
+                      <boxGeometry args={[body.size * 0.12, body.size * 0.14, body.size * 0.94]} />
+                      <meshStandardMaterial
+                        color="#9b6e42"
+                        map={isPbr ? woodTex.map : undefined}
+                        roughness={0.84}
+                        metalness={0.04}
+                      />
+                    </mesh>
+                  </group>
+                ))}
+                {/* 6-7. Diagonal Structural Cross-Braces */}
+                {[-1, 1].map((zSign) => (
+                  <mesh
+                    key={zSign}
+                    position={[0, 0, zSign * body.size * 0.47]}
+                    rotation={[0, 0, Math.PI / 4]}
+                  >
+                    <boxGeometry args={[body.size * 1.12, body.size * 0.11, body.size * 0.06]} />
+                    <meshStandardMaterial
+                      color="#8b5e34"
+                      map={isPbr ? woodTex.map : undefined}
+                      roughness={0.86}
+                      metalness={0.04}
+                    />
+                  </mesh>
+                ))}
+                {/* 8-11. Dark Riveted Corner Steel Reinforcement Posts */}
+                {[
+                  [-1, -1],
+                  [1, -1],
+                  [-1, 1],
+                  [1, 1],
+                ].map(([cx, cz], ci) => (
+                  <mesh
+                    key={ci}
+                    position={[cx * body.size * 0.47, 0, cz * body.size * 0.47]}
+                  >
+                    <boxGeometry args={[body.size * 0.11, body.size * 1.03, body.size * 0.11]} />
+                    <meshStandardMaterial color="#334155" roughness={0.34} metalness={0.82} />
+                  </mesh>
+                ))}
+              </group>
             )}
+
+            {/* Dynamic Speed-Reactive Foam Wake Ring */}
+            <mesh
+              ref={(el) => {
+                bodyWakeRefs.current[idx] = el;
+              }}
+              position={[0, -body.size * 0.12, 0]}
+              rotation={[-Math.PI / 2, 0, 0]}
+            >
+              <ringGeometry args={[body.size * 0.64, body.size * 0.84, 28]} />
+              <meshBasicMaterial
+                color="#e0f2fe"
+                transparent
+                opacity={0.16}
+                depthWrite={false}
+                side={THREE.DoubleSide}
+              />
+            </mesh>
 
             {config.showForceVectors && (
               <>
@@ -1932,6 +3021,24 @@ function WaterLabScene({
             )}
           </group>
         ))}
+
+      {/* 3D Ballistic Breaking-Wave Spray & Whitewater Gischt Droplets (InstancedMesh) */}
+      <instancedMesh
+        ref={sprayInstancedRef}
+        args={[undefined, undefined, SPRAY_COUNT]}
+        frustumCulled={false}
+        renderOrder={4}
+      >
+        <icosahedronGeometry args={[0.052, 0]} />
+        <meshStandardMaterial
+          color="#f0f9ff"
+          roughness={0.22}
+          metalness={0.04}
+          transparent
+          opacity={0.82}
+          depthWrite={false}
+        />
+      </instancedMesh>
 
       {/* Visual Auxiliary Particles: Soft Gaussian Droplets, Spray & Steam Mist */}
       <points geometry={visualParticleGeo}>
@@ -1991,6 +3098,7 @@ function WaterLabScene({
       </group>
 
       <OrbitControls
+        ref={orbitRef}
         makeDefault
         enabled
         mouseButtons={{
@@ -1998,11 +3106,14 @@ function WaterLabScene({
           MIDDLE: THREE.MOUSE.ROTATE,
           RIGHT: toolMode === 'orbit' ? THREE.MOUSE.PAN : undefined,
         }}
-        enableDamping
+        enableDamping={!isSoftwareGl}
         dampingFactor={0.07}
         minDistance={5}
         maxDistance={24}
         maxPolarAngle={Math.PI * 0.48}
+        onStart={() => {
+          camTransitionRef.current.active = false;
+        }}
       />
     </>
   );
@@ -2016,26 +3127,32 @@ export const WaterViewport3D = React.memo(function WaterViewport3D({
   canvasRef,
   ...sceneProps
 }: WaterViewport3DProps) {
+  const isSoftwareGl = useMemo(() => detectSoftwareWebGL(), []);
+
   return (
     <Canvas
       ref={canvasRef}
-      shadows
-      dpr={1}
+      frameloop={isSoftwareGl ? 'demand' : 'always'}
+      shadows={!isSoftwareGl}
+      dpr={isSoftwareGl ? 1 : [1, 2]}
       resize={{ scroll: false, debounce: { scroll: 50, resize: 0 } }}
       camera={{ position: [8.8, 7.6, 9.2], fov: 42 }}
       gl={{
-        preserveDrawingBuffer: true,
+        preserveDrawingBuffer: false,
         antialias: true,
         stencil: false,
         powerPreference: 'high-performance',
-        toneMapping: THREE.ACESFilmicToneMapping,
+        toneMapping:
+          sceneProps.toneMapping === 'aces'
+            ? THREE.ACESFilmicToneMapping
+            : THREE.AgXToneMapping,
         toneMappingExposure: 1.05,
       }}
       onContextMenu={(e) => e.preventDefault()}
       style={{ width: '100%', height: '100%' }}
       className="block"
     >
-      <WaterLabScene {...sceneProps} />
+      <WaterLabScene {...sceneProps} isSoftwareGl={isSoftwareGl} />
     </Canvas>
   );
 });

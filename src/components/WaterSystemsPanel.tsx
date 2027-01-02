@@ -18,6 +18,7 @@ import {
   computeWaterDensity,
   evaluateWaterSystems,
 } from '../services/waterSystemsModel';
+import { massDensityToNumberDensityNm3 } from '../services/molecularDensity';
 
 type WaterSystemsPanelProps = {
   config: SimulationConfig;
@@ -179,7 +180,7 @@ export const WaterSystemsPanel = React.memo(function WaterSystemsPanel({
         <div className="flex items-center justify-between">
           <h3
             className="text-xs font-bold uppercase tracking-wider text-cyan-300 flex items-center gap-1.5"
-            style={{ fontFamily: "'Space Grotesk', sans-serif" }}
+            style={{ fontFamily: "'Plus Jakarta Sans', sans-serif" }}
           >
             <Globe size={14} />
             Multiskalen-Wasserforschung
@@ -311,9 +312,14 @@ export const WaterSystemsPanel = React.memo(function WaterSystemsPanel({
         <DensityAnomalySvg tempC={config.temperatureC} salinityPsu={systemParams.salinityPsu} />
         <div className="grid grid-cols-2 gap-2 text-[11px]">
           <div className="rounded-lg bg-slate-950/60 p-2">
-            <div className="text-[10px] text-slate-400">Dichte ρ(T, S)</div>
-            <div className="font-mono font-semibold text-slate-100">
-              {analysis.densityKgM3.toFixed(2)} kg/m³
+            <div className="text-[10px] text-slate-400">Dichte ρ &amp; Moleküldichte n</div>
+            <div className="font-mono font-semibold text-slate-100 tabular-nums">
+              {analysis.densityKgM3.toFixed(1)} kg/m³
+            </div>
+            <div className="font-mono text-[10px] text-cyan-300 tabular-nums">
+              {config.temperatureC >= 100
+                ? '0.019 H₂O/nm³'
+                : `${massDensityToNumberDensityNm3(analysis.densityKgM3).toFixed(2)} H₂O/nm³`}
             </div>
           </div>
           <div className="rounded-lg bg-slate-950/60 p-2">

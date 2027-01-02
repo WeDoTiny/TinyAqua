@@ -1,12 +1,16 @@
 import { useEffect, useRef } from 'react';
 import type { MutableRefObject } from 'react';
 import type { WaterEngine } from '../services/waterEngine';
-import type { ProbeData, SimulationConfig, TelemetrySample } from '../types';
+import type { ProbeData, SimulationConfig, SolverMode, TelemetrySample } from '../types';
 
 export type SimulationClockState = {
   lastFrameMs: number;
   lastStepSignal: number;
   lastObstaclesVersion: number;
+  lastSolverMode: SolverMode | null;
+  lastGridSize: number | null;
+  lastPresetId: string | null;
+  lastStepCount: number;
   frames: number;
   dtSum: number;
   physSum: number;
@@ -22,6 +26,10 @@ export function createSimulationClockState(
     lastFrameMs: nowMs,
     lastStepSignal: initialStepSignal,
     lastObstaclesVersion: initialObstaclesVersion,
+    lastSolverMode: null,
+    lastGridSize: null,
+    lastPresetId: null,
+    lastStepCount: 0,
     frames: 0,
     dtSum: 0,
     physSum: 0,
@@ -53,8 +61,24 @@ export function advanceSimulationTick(
   },
 ): { stepped: boolean; physMs: number; reportedTelemetry: boolean } {
   const rawDeltaSec = Math.max(0.001, (nowMs - clock.lastFrameMs) / 1000);
-  const deltaSec = Math.min(0.033, rawDeltaSec);
+  const deltaSec = Math.min(1 / 60, rawDeltaSec);
   clock.lastFrameMs = nowMs;
+
+  // Flush averaging window on solver/grid/preset switch or reset so prior timings never bleed across
+  const modeOrResetChanged =
+    (clock.lastSolverMode !== null && clock.lastSolverMode !== config.solverMode) ||
+    (clock.lastGridSize !== null && clock.lastGridSize !== config.gridSize) ||
+    (clock.lastPresetId !== null && clock.lastPresetId !== config.presetId) ||
+    engine.stepCount < clock.lastStepCount;
+  if (modeOrResetChanged) {
+    clock.frames = 0;
+    clock.dtSum = 0;
+    clock.physSum = 0;
+    clock.lastTelemetryMs = nowMs;
+  }
+  clock.lastSolverMode = config.solverMode;
+  clock.lastGridSize = config.gridSize;
+  clock.lastPresetId = config.presetId;
 
   let physMs = 0;
   let stepped = false;
@@ -68,6 +92,7 @@ export function advanceSimulationTick(
     physMs = engine.step(deltaSec, config);
     stepped = true;
   }
+  clock.lastStepCount = engine.stepCount;
 
   if (engine.obstaclesVersion !== clock.lastObstaclesVersion) {
     clock.lastObstaclesVersion = engine.obstaclesVersion;
@@ -79,7 +104,7 @@ export function advanceSimulationTick(
   clock.physSum += physMs;
 
   let reportedTelemetry = false;
-  if (shouldSingleStep || nowMs - clock.lastTelemetryMs >= 240) {
+  if (shouldSingleStep || nowMs - clock.lastTelemetryMs >= 380) {
     const fps = clock.dtSum > 0 ? clock.frames / clock.dtSum : 60;
     const avgPhys = clock.frames > 0 ? clock.physSum / clock.frames : physMs;
     const telemetry = engine.collectTelemetry(fps, avgPhys, config, probePos);

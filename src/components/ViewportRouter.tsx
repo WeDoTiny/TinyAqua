@@ -49,7 +49,7 @@ export type ViewportRouterProps = WaterViewport3DProps & {
   onDiagnostics: (diag: GpuRuntimeDiagnostics) => void;
 };
 
-export const ViewportRouter: React.FC<ViewportRouterProps> = ({
+export const ViewportRouter: React.FC<ViewportRouterProps> = React.memo(({
   graphics,
   onDiagnostics,
   ...viewportProps
@@ -212,6 +212,8 @@ export const ViewportRouter: React.FC<ViewportRouterProps> = ({
         terrainRaise={viewportProps.terrainRaise}
         onObstaclesChanged={viewportProps.onObstaclesChanged}
         onTiltChange={viewportProps.onTiltChange}
+        cameraPreset={viewportProps.cameraPreset}
+        cameraPresetNonce={viewportProps.cameraPresetNonce}
       />
     );
   }
@@ -219,7 +221,7 @@ export const ViewportRouter: React.FC<ViewportRouterProps> = ({
   if (activeBackend === 'webgl2') {
     return (
       <WebGLErrorBoundary onError={handleWebglFallback}>
-        <WaterViewport3D {...viewportProps} />
+        <WaterViewport3D {...viewportProps} toneMapping={graphics.toneMapping} />
       </WebGLErrorBoundary>
     );
   }
@@ -241,4 +243,4 @@ export const ViewportRouter: React.FC<ViewportRouterProps> = ({
       onObstaclesChanged={viewportProps.onObstaclesChanged}
     />
   );
-};
+});
